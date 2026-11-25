@@ -1,0 +1,374 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+
+namespace GeminiSidekick.Acp;
+
+/// <summary>Owns the child process that runs the ACP agent and its lifetime.</summary>
+/// <remarks>
+/// On Windows the process joins a job object that terminates the whole tree when this process exits,
+/// so a crash of the server never leaves an agent running in the background.
+/// </remarks>
+public sealed class AgentProcess : IDisposable
+{
+    private readonly Process _process;
+    private readonly bool _viaShell;
+    private nint _job;
+
+    private AgentProcess(Process process, bool viaShell, string resolvedPath)
+    {
+        _process = process;
+        _viaShell = viaShell;
+        ResolvedPath = resolvedPath;
+    }
+
+    /// <summary>Gets the full path of the executable that was started.</summary>
+    public string ResolvedPath { get; }
+
+    /// <summary>Gets the stream that carries data to the agent's standard input.</summary>
+    public Stream Input => _process.StandardInput.BaseStream;
+
+    /// <summary>Gets the stream that carries data from the agent's standard output.</summary>
+    public Stream Output => _process.StandardOutput.BaseStream;
+
+    /// <summary>Gets a value indicating whether the process has exited.</summary>
+    public bool HasExited
+    {
+        get
+        {
+            try
+            {
+                return _process.HasExited;
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
+        }
+    }
+
+    /// <summary>Gets the most recent lines that the agent wrote to standard error.</summary>
+    public StderrBuffer Stderr { get; } = new();
+
+    /// <summary>Finds the full path of a command, the way the operating system shell does.</summary>
+    /// <param name="command">A command name or a path.</param>
+    /// <returns>The full path, or <see langword="null"/> if the command isn't found.</returns>
+    public static string? Resolve(string command)
+    {
+        command = Environment.ExpandEnvironmentVariables(command.Trim().Trim('"'));
+        string[] extensions = OperatingSystem.IsWindows()
+            ? ["", .. (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)]
+            : [""];
+
+        bool hasDirectory = command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar);
+        IEnumerable<string> directories = hasDirectory
+            ? [""]
+            : (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        foreach (string directory in directories)
+        {
+            foreach (string extension in extensions)
+            {
+                // On Windows a file without an extension is never executable, so skip the bare name
+                // unless the caller already wrote the extension.
+                if (OperatingSystem.IsWindows() && extension.Length == 0 && !Path.HasExtension(command))
+                {
+                    continue;
+                }
+
+                string candidate;
+                try
+                {
+                    candidate = Path.GetFullPath(Path.Combine(directory.Trim('"'), command + extension));
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue;
+                }
+
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Starts the agent process with redirected standard streams.</summary>
+    /// <param name="command">The command name or path of the agent executable.</param>
+    /// <param name="arguments">The arguments to pass to the executable.</param>
+    /// <returns>The running process.</returns>
+    /// <exception cref="FileNotFoundException">The command isn't found.</exception>
+    public static AgentProcess Start(string command, IReadOnlyList<string> arguments)
+    {
+        string path = Resolve(command)
+            ?? throw new FileNotFoundException($"Could not find '{command}' on PATH. Install the Antigravity CLI, or set GEMINI_SIDEKICK_AGY_PATH to the full path of the executable.");
+
+        var info = new ProcessStartInfo
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = new System.Text.UTF8Encoding(false),
+            StandardErrorEncoding = new System.Text.UTF8Encoding(false),
+            StandardInputEncoding = new System.Text.UTF8Encoding(false),
+        };
+
+        string extension = Path.GetExtension(path).ToLowerInvariant();
+        bool viaShell = OperatingSystem.IsWindows() && extension is ".cmd" or ".bat";
+        if (viaShell)
+        {
+            // CreateProcess can't run batch shims directly with predictable quoting, so go through cmd.exe.
+            info.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+            info.Arguments = $"/d /s /c \"\"{path}\" {string.Join(' ', arguments.Select(QuoteForCmd))}\"";
+        }
+        else
+        {
+            info.FileName = path;
+            foreach (string argument in arguments)
+            {
+                info.ArgumentList.Add(argument);
+            }
+        }
+
+        Process process = Process.Start(info) ?? throw new InvalidOperationException($"Could not start '{path}'.");
+        var agent = new AgentProcess(process, viaShell, path);
+        if (OperatingSystem.IsWindows())
+        {
+            agent.AttachToJob();
+        }
+
+        _ = Task.Run(agent.PumpStderrAsync);
+        Log.Info($"Started the agent: {path} {string.Join(' ', arguments)} (pid {process.Id}).");
+        return agent;
+    }
+
+    /// <summary>Waits for the process to exit.</summary>
+    /// <param name="cancellationToken">A token that abandons the wait.</param>
+    /// <returns>A task that completes when the process exits.</returns>
+    public Task WaitForExitAsync(CancellationToken cancellationToken = default) => _process.WaitForExitAsync(cancellationToken);
+
+    /// <summary>Stops the agent, giving it the chance to clean up its temporary files.</summary>
+    /// <returns>A task that completes when the process tree is gone.</returns>
+    public async Task StopAsync()
+    {
+        if (HasExited)
+        {
+            return;
+        }
+
+        try
+        {
+            _process.StandardInput.Close();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+        }
+
+        if (await WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            // The agent can be a self-extracting launcher that deletes its extraction directory only if it
+            // outlives its worker. Terminate the workers first and let the launcher exit on its own.
+            foreach (int child in GetWorkerProcessIds())
+            {
+                KillTree(child);
+            }
+
+            if (await WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            _process.Kill(entireProcessTree: true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            Log.Debug($"Could not kill the agent process: {ex.Message}");
+        }
+
+        await WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        _process.Dispose();
+        if (OperatingSystem.IsWindows() && _job != 0)
+        {
+            NativeMethods.CloseHandle(_job);
+            _job = 0;
+        }
+    }
+
+    private static string QuoteForCmd(string argument) =>
+        argument.Length > 0 && !argument.Any(c => char.IsWhiteSpace(c) || c is '"' or '&' or '|' or '<' or '>' or '^')
+            ? argument
+            : "\"" + argument.Replace("\"", "\\\"") + "\"";
+
+    private static void KillTree(int processId)
+    {
+        try
+        {
+            using Process process = Process.GetProcessById(processId);
+            process.Kill(entireProcessTree: true);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+        }
+    }
+
+    private async Task<bool> WaitAsync(TimeSpan timeout)
+    {
+        using var source = new CancellationTokenSource(timeout);
+        try
+        {
+            await _process.WaitForExitAsync(source.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return HasExited;
+        }
+    }
+
+    private async Task PumpStderrAsync()
+    {
+        try
+        {
+            while (await _process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
+            {
+                Stderr.Add(line);
+                Log.Debug($"agent stderr: {line}");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private unsafe void AttachToJob()
+    {
+        nint job = NativeMethods.CreateJobObject(0, 0);
+        if (job == 0)
+        {
+            Log.Debug($"CreateJobObject failed with error {Marshal.GetLastPInvokeError()}.");
+            return;
+        }
+
+        var info = default(NativeMethods.JobObjectExtendedLimitInfo);
+        info.BasicLimitInformation.LimitFlags = NativeMethods.JobObjectLimitKillOnJobClose;
+        bool configured = NativeMethods.SetInformationJobObject(job, NativeMethods.JobObjectExtendedLimitInformation, &info, (uint)sizeof(NativeMethods.JobObjectExtendedLimitInfo));
+        if (!configured || !NativeMethods.AssignProcessToJobObject(job, _process.Handle))
+        {
+            Log.Debug($"Could not place the agent in a job object (error {Marshal.GetLastPInvokeError()}).");
+            NativeMethods.CloseHandle(job);
+            return;
+        }
+
+        _job = job;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private List<int> GetWorkerProcessIds()
+    {
+        Dictionary<int, List<int>> childrenByParent = SnapshotChildren();
+        int root = _process.Id;
+
+        // When a batch shim started the agent, the real agent is the shell's child.
+        if (_viaShell && childrenByParent.TryGetValue(root, out List<int>? shellChildren) && shellChildren.Count > 0)
+        {
+            root = shellChildren[0];
+        }
+
+        return childrenByParent.TryGetValue(root, out List<int>? workers) ? workers : [];
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static unsafe Dictionary<int, List<int>> SnapshotChildren()
+    {
+        var result = new Dictionary<int, List<int>>();
+        nint snapshot = NativeMethods.CreateToolhelp32Snapshot(NativeMethods.Th32csSnapProcess, 0);
+        if (snapshot == NativeMethods.InvalidHandle)
+        {
+            return result;
+        }
+
+        try
+        {
+            var entry = default(NativeMethods.ProcessEntry32);
+            entry.Size = (uint)sizeof(NativeMethods.ProcessEntry32);
+            if (!NativeMethods.Process32First(snapshot, &entry))
+            {
+                return result;
+            }
+
+            do
+            {
+                int parent = (int)entry.ParentProcessId;
+                if (!result.TryGetValue(parent, out List<int>? list))
+                {
+                    result[parent] = list = [];
+                }
+
+                list.Add((int)entry.ProcessId);
+            }
+            while (NativeMethods.Process32Next(snapshot, &entry));
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(snapshot);
+        }
+
+        return result;
+    }
+}
+
+/// <summary>Keeps the last lines of the agent's standard error for diagnostics.</summary>
+public sealed class StderrBuffer
+{
+    private const int Capacity = 40;
+    private readonly Queue<string> _lines = new();
+    private readonly Lock _gate = new();
+
+    /// <summary>Occurs when the agent writes a line to standard error.</summary>
+    public event Action<string>? LineReceived;
+
+    /// <summary>Appends a line and discards the oldest one when the buffer is full.</summary>
+    /// <param name="line">The line to append.</param>
+    public void Add(string line)
+    {
+        lock (_gate)
+        {
+            _lines.Enqueue(line);
+            while (_lines.Count > Capacity)
+            {
+                _lines.Dequeue();
+            }
+        }
+
+        LineReceived?.Invoke(line);
+    }
+
+    /// <summary>Returns the buffered lines, oldest first.</summary>
+    /// <returns>A snapshot of the buffer.</returns>
+    public string[] Snapshot()
+    {
+        lock (_gate)
+        {
+            return [.. _lines];
+        }
+    }
+}

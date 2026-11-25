@@ -1,0 +1,11 @@
+bin/
+obj/
+artifacts/
+.vs/
+*.user
+*.mcpb
+
+# The publish script copies the native executable here.
+plugin/server/*
+!plugin/server/.gitkeep
+.bootstrap.tar.gz

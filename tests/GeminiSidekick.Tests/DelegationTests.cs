@@ -1,0 +1,163 @@
+using System.Text.Json.Nodes;
+
+namespace GeminiSidekick.Tests;
+
+public sealed class DelegationTests
+{
+    private static readonly string WorkingDirectory = Path.GetTempPath();
+
+    [Fact]
+    public async Task ListsTheFourTools()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync();
+        JsonNode result = await mcp.RequestAsync("tools/list");
+        string[] names = [.. result["tools"]!.AsArray().Select(tool => (string)tool!["name"]!)];
+        Assert.Equal(["gemini_delegate", "gemini_task_status", "gemini_task_cancel", "gemini_status"], names);
+    }
+
+    [Theory]
+    [InlineData("--protocol 1")]
+    [InlineData("--protocol 2")]
+    [InlineData("--protocol 1 --strict")]
+    public async Task DelegatesAndReturnsTheAnswer(string agentArguments)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments);
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "Say hello", ["cwd"] = WorkingDirectory });
+
+        Assert.False(isError, text);
+        Assert.Contains("COMPLETED", text);
+        Assert.Contains("Echo: Working directory for this task:", text);
+        Assert.Contains("Say hello", text);
+    }
+
+    [Theory]
+    [InlineData("--protocol 1", "read-only", "The edit was rejected.", "The command was rejected.")]
+    [InlineData("--protocol 1", "accept-edits", "The edit was applied.", "The command was rejected.")]
+    [InlineData("--protocol 2", "accept-edits", "The edit was applied.", "The command was rejected.")]
+    [InlineData("--protocol 2", "full-access", "The edit was applied.", "The command ran.")]
+    public async Task AnswersPermissionRequestsByLevel(string agentArguments, string permission, string editOutcome, string runOutcome)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments);
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject
+        {
+            ["task"] = "EDIT then RUN",
+            ["cwd"] = WorkingDirectory,
+            ["permission"] = permission,
+        });
+
+        Assert.False(isError, text);
+        Assert.Contains(editOutcome, text);
+        Assert.Contains(runOutcome, text);
+        if (permission != "full-access")
+        {
+            Assert.Contains($"Denied by the '{permission}' permission level", text);
+            Assert.Contains("[execute] Run run_command?", text);
+        }
+
+        if (permission != "read-only")
+        {
+            Assert.Contains("/work/notes.txt", text);
+        }
+    }
+
+    [Theory]
+    [InlineData("--protocol 1")]
+    [InlineData("--protocol 2")]
+    public async Task RunsAsyncTasksAndCancelsThem(string agentArguments)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments);
+        (string started, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "SLEEP", ["cwd"] = WorkingDirectory, ["mode"] = "async" });
+        Assert.Contains("Task task-1: RUNNING", started);
+
+        (string waited, _) = await mcp.CallAsync("gemini_task_status", new JsonObject { ["taskId"] = "task-1", ["waitSeconds"] = 1 });
+        Assert.Contains("RUNNING", waited);
+
+        (string cancelled, _) = await mcp.CallAsync("gemini_task_cancel", new JsonObject { ["taskId"] = "task-1" });
+        Assert.Contains("Task task-1: CANCELLED", cancelled);
+    }
+
+    [Fact]
+    public async Task TimesOutWithoutCancellingAndSupportsFollowUps()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync();
+        (string first, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "SLEEP", ["cwd"] = WorkingDirectory, ["timeoutSeconds"] = 1 });
+        Assert.Contains("RUNNING", first);
+
+        (string busy, bool busyError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "again", ["sessionId"] = "sess-1" });
+        Assert.True(busyError);
+        Assert.Contains("busy with task task-1", busy);
+
+        await mcp.CallAsync("gemini_task_cancel", new JsonObject { ["taskId"] = "task-1" });
+        (string followUp, bool followUpError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "second turn", ["sessionId"] = "sess-1" });
+        Assert.False(followUpError, followUp);
+        Assert.Contains("Echo: second turn", followUp);
+    }
+
+    [Theory]
+    [InlineData("--protocol 1")]
+    [InlineData("--protocol 2")]
+    public async Task SignsInWhenTheAgentRequiresIt(string agentArguments)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments + " --require-auth");
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory });
+        Assert.False(isError, text);
+        Assert.Contains("COMPLETED", text);
+    }
+
+    [Theory]
+    [InlineData("--protocol 1")]
+    [InlineData("--protocol 2")]
+    public async Task SelectsModelsAndReportsUnknownOnes(string agentArguments)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments);
+        (string known, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory, ["model"] = "pro" });
+        Assert.Contains("Model: gemini-pro", known);
+
+        (string unknown, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory, ["model"] = "gpt-5" });
+        Assert.Contains("Model 'gpt-5' isn't available", unknown);
+        Assert.Contains("gemini-pro (Gemini Pro)", unknown);
+    }
+
+    [Theory]
+    [InlineData("--protocol 1")]
+    [InlineData("--protocol 2")]
+    public async Task ReportsAgentFailures(string agentArguments)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments);
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "FAIL", ["cwd"] = WorkingDirectory });
+        Assert.True(isError);
+        Assert.Contains("FAILED", text);
+        Assert.Contains("The model is overloaded", text);
+    }
+
+    [Fact]
+    public async Task ReportsAMissingAgent()
+    {
+        var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_AGY_PATH"] = "no-such-agent-binary" };
+        await using McpHarness mcp = await McpHarness.StartAsync(environment: environment);
+
+        (string delegated, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory });
+        Assert.True(isError);
+        Assert.Contains("GEMINI_SIDEKICK_AGY_PATH", delegated);
+
+        (string status, _) = await mcp.CallAsync("gemini_status", []);
+        Assert.Contains("Agent: NOT AVAILABLE", status);
+    }
+
+    [Fact]
+    public async Task ReportsStatusAndValidatesArguments()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync();
+        (string status, _) = await mcp.CallAsync("gemini_status", []);
+        Assert.Contains("Agent: fake-agent 1.0.0", status);
+        Assert.Contains("ACP protocol version: 1", status);
+
+        (string missing, bool missingError) = await mcp.CallAsync("gemini_delegate", []);
+        Assert.True(missingError);
+        Assert.Contains("'task' argument is required", missing);
+
+        (string badDirectory, bool directoryError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "x", ["cwd"] = Path.Combine(WorkingDirectory, "does-not-exist-42") });
+        Assert.True(directoryError);
+        Assert.Contains("doesn't exist", badDirectory);
+    }
+}

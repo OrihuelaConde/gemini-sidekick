@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Test and publish
+        shell: pwsh
+        run: ./scripts/publish.ps1
+
+      - name: Check the executable
+        shell: pwsh
+        run: ./artifacts/publish/win-x64/gemini-sidekick.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gemini-sidekick-win-x64
+          path: |
+            artifacts/publish/win-x64/gemini-sidekick.exe
+            artifacts/gemini-sidekick.mcpb

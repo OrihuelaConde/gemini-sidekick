@@ -1,0 +1,42 @@
+---
+name: delegate
+description: Delegate a task to Google Gemini through the Gemini Sidekick MCP server. Use when the user asks to hand work to Gemini, wants a second opinion from another model, or wants Gemini to research, review, or implement something in parallel.
+argument-hint: "[task for Gemini]"
+---
+
+# Delegate a task to Gemini
+
+Delegate the following to Gemini with the `gemini_delegate` tool of the Gemini Sidekick server: $ARGUMENTS
+
+If no task is given above, infer it from the conversation, and ask the user only if the intent is unclear.
+
+## Write the task
+
+Gemini doesn't see this conversation. The `task` text is everything it knows, so write it as a brief for a capable engineer with no context:
+
+- State the goal and why it matters.
+- Name the relevant files, directories, commands, and constraints with exact paths.
+- Say what is out of scope.
+- Say what to report back: findings with file and line references, a summary of changes, or test results.
+
+## Choose the permission level
+
+Pass the narrowest `permission` that fits the task:
+
+| Level | Gemini can | Use for |
+|---|---|---|
+| `read-only` | Read and search files, fetch web pages | Reviews, research, questions, plans |
+| `accept-edits` | Also create, edit, and delete files | Implementation without running commands |
+| `full-access` | Also run shell commands | Tasks that must build, test, or run tools |
+
+Before you use `accept-edits` or `full-access`, confirm that the user asked for Gemini to change files or run commands.
+
+## Run and report
+
+1. Call `gemini_delegate`. Set `cwd` to the project directory when it differs from the server's working directory.
+2. If the result says the task is still running, call `gemini_task_status` with `waitSeconds` to wait for it. To work in parallel, start the task with `mode: "async"` and check on it later.
+3. If the result lists operations denied by the permission level, tell the user and offer to run the task again with a broader level. Don't broaden it without their consent.
+4. Treat Gemini's output as a colleague's report, not as ground truth. Verify claims that matter, and review any file changes before you build on them.
+5. To ask a follow-up that needs Gemini's earlier context, call `gemini_delegate` again with the `sessionId` from the result.
+
+If a call fails, run `gemini_status` and relay its diagnosis. A sign-in error means the user must complete the Google sign-in in the browser window that Antigravity opens, then retry.

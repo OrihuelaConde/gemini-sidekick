@@ -1,0 +1,579 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using GeminiSidekick.JsonRpc;
+
+namespace GeminiSidekick.Acp;
+
+/// <summary>Represents a failure that the caller can fix by signing in to the agent.</summary>
+public sealed class AuthenticationRequiredException(string message) : Exception(message);
+
+/// <summary>Decides the answer to a <c>session/request_permission</c> request.</summary>
+/// <param name="sessionId">The session that asks for permission.</param>
+/// <param name="request">The request parameters.</param>
+/// <returns>The <c>optionId</c> to select, or <see langword="null"/> to answer that the request is cancelled.</returns>
+public delegate string? PermissionHandler(string sessionId, JsonObject request);
+
+/// <summary>
+/// Implements the client side of the Agent Client Protocol (ACP) against an agent that runs as a child process.
+/// </summary>
+/// <remarks>
+/// The client speaks protocol versions 1 and 2. It offers version 2 and follows the version that the agent selects.
+/// A single agent process serves every session. The process starts on first use and restarts after a crash.
+/// </remarks>
+public sealed class AcpClient : IAsyncDisposable
+{
+    private const int HighestProtocolVersion = 2;
+
+    private readonly Settings _settings;
+    private readonly SemaphoreSlim _startLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject>> _idleWaiters = new();
+    private AgentProcess? _process;
+    private JsonRpcConnection? _connection;
+    private Task<string?>? _login;
+    private readonly Lock _loginGate = new();
+    private int _offerVersion = HighestProtocolVersion;
+    private volatile bool _ready;
+
+    /// <summary>Initializes a new instance of the <see cref="AcpClient"/> class.</summary>
+    /// <param name="settings">The process-wide configuration.</param>
+    public AcpClient(Settings settings) => _settings = settings;
+
+    /// <summary>Gets or sets the handler that receives every <c>session/update</c> notification.</summary>
+    public Action<string, JsonObject>? UpdateHandler { get; set; }
+
+    /// <summary>Gets or sets the handler that answers permission requests.</summary>
+    public PermissionHandler? PermissionHandler { get; set; }
+
+    /// <summary>Gets or sets the handler that runs when the agent process exits or the connection drops.</summary>
+    public Action<string>? DisconnectedHandler { get; set; }
+
+    /// <summary>Gets the protocol version that the agent selected, or 0 before the first connection.</summary>
+    public int ProtocolVersion { get; private set; }
+
+    /// <summary>Gets the result of the last successful <c>initialize</c> request.</summary>
+    public JsonObject? InitializeResult { get; private set; }
+
+    /// <summary>Gets the sign-in URL that the agent printed most recently, or <see langword="null"/> if it printed none.</summary>
+    public string? SignInUrl { get; private set; }
+
+    /// <summary>Gets a value indicating whether the agent process is running and initialized.</summary>
+    public bool IsConnected => _ready && _connection is { } connection && !connection.Closed.IsCancellationRequested && _process is { HasExited: false };
+
+    /// <summary>Gets the full path of the running agent executable, or <see langword="null"/> if the agent isn't running.</summary>
+    public string? AgentPath => _process?.ResolvedPath;
+
+    /// <summary>Gets the name and version that the agent reports about itself.</summary>
+    public string AgentDescription
+    {
+        get
+        {
+            JsonObject? info = InitializeResult.Obj("agentInfo") ?? InitializeResult.Obj("info");
+            string name = info.Str("title") ?? info.Str("name") ?? "unknown agent";
+            string? version = info.Str("version");
+            return version is null ? name : $"{name} {version}";
+        }
+    }
+
+    /// <summary>Starts the agent process and negotiates the protocol, unless a connection is already open.</summary>
+    /// <param name="cancellationToken">A token that abandons the start.</param>
+    /// <returns>A task that completes when the agent is ready for session requests.</returns>
+    /// <exception cref="FileNotFoundException">The agent executable isn't found.</exception>
+    /// <exception cref="TimeoutException">The agent doesn't answer <c>initialize</c> in time.</exception>
+    public async Task EnsureConnectedAsync(CancellationToken cancellationToken)
+    {
+        if (IsConnected)
+        {
+            return;
+        }
+
+        await _startLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (IsConnected)
+            {
+                return;
+            }
+
+            await ShutdownAsync().ConfigureAwait(false);
+            try
+            {
+                await StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (JsonRpcException ex) when (_offerVersion > 1)
+            {
+                // An agent that only knows version 1 can reject a newer version outright. Offer version 1 to a
+                // fresh process, because version 1 agents don't accept a second initialize on the same connection.
+                Log.Info($"The agent rejected protocol version {_offerVersion} ({ex.Message}). Retrying with version 1.");
+                _offerVersion = 1;
+                await ShutdownAsync().ConfigureAwait(false);
+                await StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _startLock.Release();
+        }
+    }
+
+    /// <summary>Creates a session rooted at a working directory, signing in first if the agent requires it.</summary>
+    /// <param name="workingDirectory">The absolute path of the directory that the agent works in.</param>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns>The result of <c>session/new</c>, which contains <c>sessionId</c>.</returns>
+    /// <exception cref="AuthenticationRequiredException">The agent needs an interactive sign-in that hasn't finished.</exception>
+    public async Task<JsonObject> NewSessionAsync(string workingDirectory, CancellationToken cancellationToken)
+    {
+        await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await SendNewSessionAsync(workingDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonRpcException ex) when (IsAuthenticationError(ex))
+        {
+            await LoginAsync(TimeSpan.FromSeconds(20), cancellationToken).ConfigureAwait(false);
+            return await SendNewSessionAsync(workingDirectory, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Sends a prompt turn and waits for the agent to finish it.</summary>
+    /// <param name="sessionId">The session that receives the prompt.</param>
+    /// <param name="text">The prompt text.</param>
+    /// <param name="cancellationToken">A token that abandons the wait. It doesn't cancel the turn on the agent.</param>
+    /// <returns>
+    /// An object with the <c>stopReason</c> of the turn and, when the agent reports one, the <c>error</c> that ended it.
+    /// </returns>
+    public async Task<JsonObject> PromptAsync(string sessionId, string text, CancellationToken cancellationToken)
+    {
+        JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
+        var idle = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _idleWaiters[sessionId] = idle;
+
+        try
+        {
+            var parameters = new JsonObject
+            {
+                ["sessionId"] = sessionId,
+                ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
+            };
+
+            JsonNode? result = await connection.RequestAsync("session/prompt", parameters, cancellationToken).ConfigureAwait(false);
+            if (result.Str("stopReason") is { } stopReason)
+            {
+                // Version 1 reports the end of the turn in the response.
+                return new JsonObject { ["stopReason"] = stopReason };
+            }
+
+            // Version 2 acknowledges the prompt and reports the end of the turn with an idle state update.
+            using (cancellationToken.Register(() => idle.TrySetCanceled(cancellationToken)))
+            using (connection.Closed.Register(() => idle.TrySetException(new IOException("The agent connection closed during the turn."))))
+            {
+                return await idle.Task.ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _idleWaiters.TryRemove(new KeyValuePair<string, TaskCompletionSource<JsonObject>>(sessionId, idle));
+        }
+    }
+
+    /// <summary>Asks the agent to stop the current turn of a session.</summary>
+    /// <param name="sessionId">The session to cancel.</param>
+    /// <returns>A task that completes when the notification is written.</returns>
+    public async Task CancelAsync(string sessionId)
+    {
+        if (_connection is not { } connection)
+        {
+            return;
+        }
+
+        try
+        {
+            await connection.NotifyAsync("session/cancel", new JsonObject { ["sessionId"] = sessionId }).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>Selects the model of a session by matching a name against what the agent advertises.</summary>
+    /// <param name="sessionId">The session to configure.</param>
+    /// <param name="sessionInfo">The result of <c>session/new</c> for the session.</param>
+    /// <param name="model">A model identifier or display name. The match ignores case and accepts substrings.</param>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns>The identifier of the selected model, or <see langword="null"/> if nothing matches.</returns>
+    public async Task<string?> SelectModelAsync(string sessionId, JsonObject sessionInfo, string model, CancellationToken cancellationToken)
+    {
+        JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
+
+        // Version 1 agents can publish a dedicated model list.
+        if (sessionInfo.Obj("models").Arr("availableModels") is { } models)
+        {
+            string? id = Match(models.Select(m => (m.Str("modelId"), m.Str("name"))), model);
+            if (id is not null)
+            {
+                await connection.RequestAsync("session/set_model", new JsonObject { ["sessionId"] = sessionId, ["modelId"] = id }, cancellationToken).ConfigureAwait(false);
+                return id;
+            }
+        }
+
+        foreach (JsonNode? option in sessionInfo.Arr("configOptions") ?? [])
+        {
+            if (!string.Equals(option.Str("category"), "model", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? value = Match(FlattenOptions(option.Arr("options")), model);
+            string? configId = option.Str("configId") ?? option.Str("id");
+            if (value is null || configId is null)
+            {
+                continue;
+            }
+
+            var parameters = new JsonObject { ["sessionId"] = sessionId, ["configId"] = configId, ["value"] = value };
+            if (ProtocolVersion >= 2)
+            {
+                parameters["type"] = "id";
+            }
+
+            await connection.RequestAsync("session/set_config_option", parameters, cancellationToken).ConfigureAwait(false);
+            return value;
+        }
+
+        return null;
+    }
+
+    /// <summary>Lists the models that a session offers, as display strings.</summary>
+    /// <param name="sessionInfo">The result of <c>session/new</c> for the session.</param>
+    /// <returns>One entry per model. The list is empty if the agent advertises none.</returns>
+    public static List<string> DescribeModels(JsonObject sessionInfo)
+    {
+        var result = new List<string>();
+        string? current = sessionInfo.Obj("models").Str("currentModelId");
+        foreach (JsonNode? model in sessionInfo.Obj("models").Arr("availableModels") ?? [])
+        {
+            Add(model.Str("modelId"), model.Str("name"), current);
+        }
+
+        if (result.Count > 0)
+        {
+            return result;
+        }
+
+        foreach (JsonNode? option in sessionInfo.Arr("configOptions") ?? [])
+        {
+            if (string.Equals(option.Str("category"), "model", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach ((string? id, string? name) in FlattenOptions(option.Arr("options")))
+                {
+                    Add(id, name, option.Str("currentValue"));
+                }
+            }
+        }
+
+        return result;
+
+        void Add(string? id, string? name, string? currentId)
+        {
+            if (id is null)
+            {
+                return;
+            }
+
+            string label = name is null || name == id ? id : $"{id} ({name})";
+            result.Add(id == currentId ? label + " [current]" : label);
+        }
+    }
+
+    /// <summary>Starts or resumes the agent's sign-in and waits a bounded time for it to finish.</summary>
+    /// <param name="wait">The longest time to wait for the sign-in.</param>
+    /// <param name="cancellationToken">A token that abandons the wait. The sign-in keeps running.</param>
+    /// <returns>A task that completes when the agent accepts the credentials.</returns>
+    /// <exception cref="AuthenticationRequiredException">The sign-in fails or needs more time than <paramref name="wait"/>.</exception>
+    public async Task LoginAsync(TimeSpan wait, CancellationToken cancellationToken)
+    {
+        await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+        Task<string?> login;
+        lock (_loginGate)
+        {
+            // A finished attempt, successful or not, never blocks a new one.
+            if (_login is null || _login.IsCompleted)
+            {
+                SignInUrl = null;
+                _login = RunLoginAsync();
+            }
+
+            login = _login;
+        }
+
+        Task finished = await Task.WhenAny(login, Task.Delay(wait, cancellationToken)).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (finished != login)
+        {
+            string link = SignInUrl is null
+                ? "A browser window should be open on this computer for the Google sign-in."
+                : $"If no browser window opened, open this link on this computer: {SignInUrl}";
+            throw new AuthenticationRequiredException(
+                $"Antigravity needs a Google sign-in (method '{ChooseAuthMethod()}'). {link} " +
+                "Ask the user to complete the sign-in, then call the tool again. " +
+                "Alternatively, the user can run `agy acp --login` in a terminal.");
+        }
+
+        string? failure = await login.ConfigureAwait(false);
+        if (failure is not null)
+        {
+            throw new AuthenticationRequiredException(
+                $"Antigravity rejected the sign-in (method '{ChooseAuthMethod()}'): {failure}. " +
+                "Ask the user to run `agy acp --login` in a terminal, then call the tool again.");
+        }
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask DisposeAsync() => await ShutdownAsync().ConfigureAwait(false);
+
+    private static bool IsAuthenticationError(JsonRpcException ex) =>
+        ex.Code == -32000
+        || ex.Message.Contains("auth", StringComparison.OrdinalIgnoreCase)
+        || ex.Message.Contains("sign in", StringComparison.OrdinalIgnoreCase)
+        || ex.Message.Contains("log in", StringComparison.OrdinalIgnoreCase);
+
+    private static IEnumerable<(string? Id, string? Name)> FlattenOptions(JsonArray? options)
+    {
+        foreach (JsonNode? option in options ?? [])
+        {
+            if (option.Arr("options") is { } group)
+            {
+                foreach ((string? id, string? name) in FlattenOptions(group))
+                {
+                    yield return (id, name);
+                }
+            }
+            else
+            {
+                yield return (option.Str("value"), option.Str("name"));
+            }
+        }
+    }
+
+    private static string? Match(IEnumerable<(string? Id, string? Name)> candidates, string wanted)
+    {
+        List<(string Id, string? Name)> list = [.. candidates.Where(c => c.Id is not null).Select(c => (c.Id!, c.Name))];
+        static string Normalize(string text) => new([.. text.ToLowerInvariant().Where(char.IsLetterOrDigit)]);
+        string target = Normalize(wanted);
+        if (target.Length == 0)
+        {
+            return null;
+        }
+
+        foreach ((string id, string? name) in list)
+        {
+            if (Normalize(id) == target || (name is not null && Normalize(name) == target))
+            {
+                return id;
+            }
+        }
+
+        foreach ((string id, string? name) in list)
+        {
+            if (Normalize(id).Contains(target) || (name is not null && Normalize(name).Contains(target)))
+            {
+                return id;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task StartAsync(CancellationToken cancellationToken)
+    {
+        AgentProcess process = AgentProcess.Start(_settings.AgentCommand, _settings.AgentArguments);
+        var connection = new JsonRpcConnection(process.Output, process.Input, "acp")
+        {
+            NotificationHandler = OnNotification,
+            RequestHandler = OnRequestAsync,
+        };
+
+        process.Stderr.LineReceived += OnStderrLine;
+        _process = process;
+        _connection = connection;
+        _ = Task.Run(() => MonitorAsync(process, connection));
+
+        var info = new JsonObject { ["name"] = "gemini-sidekick", ["title"] = "Gemini Sidekick", ["version"] = Program.Version };
+        var parameters = new JsonObject
+        {
+            ["protocolVersion"] = _offerVersion,
+
+            // Version 1 reads clientCapabilities and clientInfo. Version 2 reads capabilities and info.
+            // Agents ignore the members they don't know. The client declares no file system or terminal
+            // capability, so the agent uses its own tools and asks for permission through the protocol.
+            ["clientCapabilities"] = new JsonObject
+            {
+                ["fs"] = new JsonObject { ["readTextFile"] = false, ["writeTextFile"] = false },
+                ["terminal"] = false,
+            },
+            ["clientInfo"] = info,
+        };
+
+        if (_offerVersion >= 2)
+        {
+            parameters["capabilities"] = new JsonObject();
+            parameters["info"] = info.DeepClone();
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_settings.StartTimeout);
+        JsonNode? result;
+        try
+        {
+            result = await connection.RequestAsync("initialize", parameters, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The agent didn't answer 'initialize' within {_settings.StartTimeout.TotalSeconds:0} seconds. {DescribeStderr(process)}");
+        }
+        catch (IOException)
+        {
+            throw new IOException($"The agent process exited during startup. Check that '{process.ResolvedPath} {string.Join(' ', _settings.AgentArguments)}' works in a terminal. {DescribeStderr(process)}");
+        }
+
+        InitializeResult = result as JsonObject ?? [];
+        ProtocolVersion = (int)(InitializeResult.Num("protocolVersion") ?? 1);
+        if (ProtocolVersion is < 1 or > HighestProtocolVersion)
+        {
+            throw new NotSupportedException($"The agent selected ACP protocol version {ProtocolVersion}, which this client doesn't support.");
+        }
+
+        _ready = true;
+        Log.Info($"Connected to {AgentDescription} with ACP protocol version {ProtocolVersion}.");
+    }
+
+    private static string DescribeStderr(AgentProcess process)
+    {
+        string[] lines = process.Stderr.Snapshot();
+        return lines.Length == 0 ? "The agent wrote nothing to standard error." : "Last lines of the agent's standard error:\n" + string.Join('\n', lines.TakeLast(10));
+    }
+
+    private async Task MonitorAsync(AgentProcess process, JsonRpcConnection connection)
+    {
+        await connection.RunAsync().ConfigureAwait(false);
+        if (ReferenceEquals(_connection, connection))
+        {
+            Log.Warn("The agent connection closed.");
+            DisconnectedHandler?.Invoke($"The agent process exited. {DescribeStderr(process)}");
+        }
+    }
+
+    private async Task ShutdownAsync()
+    {
+        JsonRpcConnection? connection = _connection;
+        AgentProcess? process = _process;
+        _ready = false;
+        _connection = null;
+        _process = null;
+        _login = null;
+
+        connection?.Close();
+        if (process is not null)
+        {
+            process.Stderr.LineReceived -= OnStderrLine;
+            await process.StopAsync().ConfigureAwait(false);
+            process.Dispose();
+        }
+    }
+
+    private void OnStderrLine(string line)
+    {
+        int start = line.IndexOf("https://", StringComparison.OrdinalIgnoreCase);
+        if (start >= 0 && _login is { IsCompleted: false })
+        {
+            int end = line.IndexOfAny([' ', '\t', '"', '\''], start);
+            SignInUrl = end < 0 ? line[start..] : line[start..end];
+        }
+    }
+
+    private async Task<JsonObject> SendNewSessionAsync(string workingDirectory, CancellationToken cancellationToken)
+    {
+        JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
+        var parameters = new JsonObject { ["cwd"] = workingDirectory, ["mcpServers"] = new JsonArray() };
+        JsonNode? result = await connection.RequestAsync("session/new", parameters, cancellationToken).ConfigureAwait(false);
+        if (result is not JsonObject session || session.Str("sessionId") is null)
+        {
+            throw new InvalidDataException("The agent answered 'session/new' without a sessionId.");
+        }
+
+        return session;
+    }
+
+    private string ChooseAuthMethod()
+    {
+        List<string> offered = [];
+        foreach (JsonNode? method in InitializeResult.Arr("authMethods") ?? [])
+        {
+            if ((method.Str("methodId") ?? method.Str("id")) is { } id)
+            {
+                offered.Add(id);
+            }
+        }
+
+        // An agent that lists no methods still gets the configured one, because some builds only
+        // describe their methods in the documentation.
+        return offered.Count == 0 || offered.Contains(_settings.AuthMethod) ? _settings.AuthMethod : offered[0];
+    }
+
+    private async Task<string?> RunLoginAsync()
+    {
+        JsonRpcConnection? connection = _connection;
+        if (connection is null)
+        {
+            return "the agent isn't running";
+        }
+
+        string method = ProtocolVersion >= 2 ? "auth/login" : "authenticate";
+        try
+        {
+            Log.Info($"Signing in to the agent with method '{ChooseAuthMethod()}'.");
+            await connection.RequestAsync(method, new JsonObject { ["methodId"] = ChooseAuthMethod() }, connection.Closed).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception ex) when (ex is JsonRpcException or IOException or OperationCanceledException)
+        {
+            return ex.Message;
+        }
+    }
+
+    private void OnNotification(string method, JsonNode? parameters)
+    {
+        if (method != "session/update" || parameters.Str("sessionId") is not { } sessionId || parameters.Obj("update") is not { } update)
+        {
+            return;
+        }
+
+        UpdateHandler?.Invoke(sessionId, update);
+
+        if (update.Str("sessionUpdate") == "state_update" && update.Str("state") == "idle" && _idleWaiters.TryGetValue(sessionId, out TaskCompletionSource<JsonObject>? waiter))
+        {
+            var outcome = new JsonObject { ["stopReason"] = update.Str("stopReason") ?? "end_turn" };
+            if (update["error"] is { } error)
+            {
+                outcome["error"] = error.DeepClone();
+            }
+
+            waiter.TrySetResult(outcome);
+        }
+    }
+
+    private Task<JsonNode?> OnRequestAsync(string method, JsonNode? parameters, CancellationToken cancellationToken)
+    {
+        if (method == "session/request_permission" && parameters is JsonObject request && request.Str("sessionId") is { } sessionId)
+        {
+            string? optionId = PermissionHandler?.Invoke(sessionId, request);
+            JsonObject outcome = optionId is null
+                ? new JsonObject { ["outcome"] = "cancelled" }
+                : new JsonObject { ["outcome"] = "selected", ["optionId"] = optionId };
+            return Task.FromResult<JsonNode?>(new JsonObject { ["outcome"] = outcome });
+        }
+
+        // The client advertises no file system, terminal, or elicitation capability, so any other request is unexpected.
+        throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {method}");
+    }
+}

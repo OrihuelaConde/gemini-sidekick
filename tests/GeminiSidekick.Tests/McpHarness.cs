@@ -1,0 +1,109 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+
+namespace GeminiSidekick.Tests;
+
+/// <summary>Runs the server as a child process wired to the fake agent, and talks MCP to it.</summary>
+public sealed class McpHarness : IAsyncDisposable
+{
+    private readonly Process _server;
+    private int _nextId;
+
+    private McpHarness(Process server) => _server = server;
+
+    /// <summary>Starts the server and completes the MCP handshake.</summary>
+    /// <param name="agentArguments">The arguments for the fake agent, such as <c>--protocol 2</c>.</param>
+    /// <param name="environment">Extra environment variables for the server.</param>
+    /// <returns>A connected harness.</returns>
+    public static async Task<McpHarness> StartAsync(string agentArguments = "", Dictionary<string, string>? environment = null)
+    {
+        string directory = AppContext.BaseDirectory;
+        var info = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            WorkingDirectory = directory,
+        };
+        info.ArgumentList.Add(Path.Combine(directory, "gemini-sidekick.dll"));
+        info.Environment["GEMINI_SIDEKICK_AGY_PATH"] = "dotnet";
+        info.Environment["GEMINI_SIDEKICK_AGY_ARGS"] = $"\"{Path.Combine(directory, "FakeAcpAgent.dll")}\" {agentArguments}";
+        info.Environment["GEMINI_SIDEKICK_LOG_LEVEL"] = "warn";
+        foreach ((string key, string value) in environment ?? [])
+        {
+            info.Environment[key] = value;
+        }
+
+        Process server = Process.Start(info)!;
+        _ = server.StandardError.ReadToEndAsync();
+        var harness = new McpHarness(server);
+
+        JsonNode result = await harness.RequestAsync("initialize", new JsonObject
+        {
+            ["protocolVersion"] = "2025-06-18",
+            ["capabilities"] = new JsonObject(),
+            ["clientInfo"] = new JsonObject { ["name"] = "tests", ["version"] = "1.0" },
+        });
+        Assert.Equal("2025-06-18", (string?)result["protocolVersion"]);
+        await harness.SendAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/initialized" });
+        return harness;
+    }
+
+    /// <summary>Sends a request and returns its result.</summary>
+    public async Task<JsonNode> RequestAsync(string method, JsonObject? parameters = null)
+    {
+        int id = ++_nextId;
+        var request = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method };
+        if (parameters is not null)
+        {
+            request["params"] = parameters;
+        }
+
+        await SendAsync(request);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        while (true)
+        {
+            string line = await _server.StandardOutput.ReadLineAsync(timeout.Token) ?? throw new IOException("The server closed its output.");
+            JsonNode message = JsonNode.Parse(line)!;
+            if (message["id"] is { } responseId && (int)responseId == id)
+            {
+                Assert.True(message["error"] is null, $"Unexpected JSON-RPC error: {message["error"]}");
+                return message["result"]!;
+            }
+        }
+    }
+
+    /// <summary>Calls a tool and returns its text and error flag.</summary>
+    public async Task<(string Text, bool IsError)> CallAsync(string tool, JsonObject arguments)
+    {
+        JsonNode result = await RequestAsync("tools/call", new JsonObject { ["name"] = tool, ["arguments"] = arguments });
+        return ((string)result["content"]![0]!["text"]!, (bool)result["isError"]!);
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask DisposeAsync()
+    {
+        _server.StandardInput.Close();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await _server.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            _server.Kill(entireProcessTree: true);
+            throw new TimeoutException("The server didn't exit after its input closed.");
+        }
+        finally
+        {
+            _server.Dispose();
+        }
+    }
+
+    private async Task SendAsync(JsonObject message)
+    {
+        await _server.StandardInput.WriteLineAsync(message.ToJsonString());
+        await _server.StandardInput.FlushAsync();
+    }
+}

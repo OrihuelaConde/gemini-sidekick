@@ -1,0 +1,255 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using GeminiSidekick.Acp;
+using GeminiSidekick.JsonRpc;
+
+namespace GeminiSidekick.Tasks;
+
+/// <summary>Represents an invalid request that the caller can correct.</summary>
+public sealed class TaskRequestException(string message) : Exception(message);
+
+/// <summary>Creates delegated tasks, routes the agent's updates to them, and answers permission requests.</summary>
+public sealed class TaskManager
+{
+    private readonly AcpClient _client;
+    private readonly Settings _settings;
+    private readonly ConcurrentDictionary<string, DelegatedTask> _tasks = new();
+    private readonly ConcurrentDictionary<string, Session> _sessions = new();
+    private int _nextTask;
+
+    /// <summary>Initializes a new instance of the <see cref="TaskManager"/> class.</summary>
+    /// <param name="client">The ACP client that reaches the agent.</param>
+    /// <param name="settings">The process-wide configuration.</param>
+    public TaskManager(AcpClient client, Settings settings)
+    {
+        _client = client;
+        _settings = settings;
+        client.UpdateHandler = OnUpdate;
+        client.PermissionHandler = OnPermissionRequest;
+        client.DisconnectedHandler = OnDisconnected;
+    }
+
+    /// <summary>Gets every task created since the server started, oldest first.</summary>
+    public IEnumerable<DelegatedTask> Tasks => _tasks.Values.OrderBy(task => task.Started);
+
+    /// <summary>Gets the models that the most recent session advertised.</summary>
+    public IReadOnlyList<string> KnownModels { get; private set; } = [];
+
+    /// <summary>Starts a task in a new session or as a follow-up turn of an existing session.</summary>
+    /// <param name="prompt">The task description to send to the agent.</param>
+    /// <param name="title">A short label for the task, or <see langword="null"/> to derive one from the prompt.</param>
+    /// <param name="workingDirectory">The directory for a new session. Ignored for follow-ups.</param>
+    /// <param name="sessionId">The session to continue, or <see langword="null"/> to create a session.</param>
+    /// <param name="permission">The permission level, or <see langword="null"/> to use the session's or the default one.</param>
+    /// <param name="model">The model to select, or <see langword="null"/> to keep the current one.</param>
+    /// <param name="cancellationToken">A token that abandons the start before the prompt is sent.</param>
+    /// <returns>The running task.</returns>
+    /// <exception cref="TaskRequestException">The arguments don't describe a valid task.</exception>
+    public async Task<DelegatedTask> StartAsync(string prompt, string? title, string? workingDirectory, string? sessionId, PermissionLevel? permission, string? model, CancellationToken cancellationToken)
+    {
+        Session session;
+        string? modelNote = null;
+        string text = prompt;
+        model ??= sessionId is null ? _settings.DefaultModel : null;
+
+        if (sessionId is not null)
+        {
+            if (!_sessions.TryGetValue(sessionId, out session!))
+            {
+                throw new TaskRequestException($"Unknown sessionId '{sessionId}'. Sessions end when the server or the agent restarts. Omit sessionId to start a new conversation.");
+            }
+
+            if (session.Current is { State: TaskState.Running } running)
+            {
+                throw new TaskRequestException($"Session '{sessionId}' is busy with task {running.Id}. Wait for it with gemini_task_status or stop it with gemini_task_cancel.");
+            }
+        }
+        else
+        {
+            string directory = ResolveDirectory(workingDirectory);
+            JsonObject info = await _client.NewSessionAsync(directory, cancellationToken).ConfigureAwait(false);
+            session = new Session(info.Str("sessionId")!, directory, info);
+            _sessions[session.Id] = session;
+            KnownModels = AcpClient.DescribeModels(info);
+
+            // The agent can run commands in a different root than the session directory, so state it in the prompt.
+            text = $"Working directory for this task: {directory}\n\n{prompt}";
+        }
+
+        if (model is not null)
+        {
+            try
+            {
+                string? selected = await _client.SelectModelAsync(session.Id, session.Info, model, cancellationToken).ConfigureAwait(false);
+                if (selected is null)
+                {
+                    List<string> available = AcpClient.DescribeModels(session.Info);
+                    modelNote = $"Model '{model}' isn't available, so the agent's current model was used. Available models: {(available.Count == 0 ? "none advertised" : string.Join(", ", available))}.";
+                }
+                else
+                {
+                    session.Model = selected;
+                }
+            }
+            catch (JsonRpcException ex)
+            {
+                modelNote = $"The agent rejected model '{model}' ({ex.Message}), so its current model was used.";
+            }
+        }
+
+        session.Permission = permission ?? session.Permission ?? _settings.DefaultPermission;
+        var task = new DelegatedTask
+        {
+            Id = $"task-{Interlocked.Increment(ref _nextTask)}",
+            SessionId = session.Id,
+            Title = string.IsNullOrWhiteSpace(title) ? Summarize(prompt) : title.Trim(),
+            WorkingDirectory = session.WorkingDirectory,
+            Permission = session.Permission.Value,
+            Model = session.Model,
+        };
+
+        if (modelNote is not null)
+        {
+            task.AddNote(modelNote);
+        }
+
+        _tasks[task.Id] = task;
+        session.Current = task;
+        _ = Task.Run(() => RunAsync(task, text));
+        return task;
+    }
+
+    /// <summary>Finds a task by its identifier.</summary>
+    /// <param name="taskId">The task identifier.</param>
+    /// <returns>The task.</returns>
+    /// <exception cref="TaskRequestException">No task has the identifier.</exception>
+    public DelegatedTask Get(string taskId) =>
+        _tasks.TryGetValue(taskId.Trim(), out DelegatedTask? task)
+            ? task
+            : throw new TaskRequestException($"Unknown taskId '{taskId}'. Known tasks: {(_tasks.IsEmpty ? "none" : string.Join(", ", Tasks.Select(t => t.Id)))}.");
+
+    /// <summary>Asks the agent to stop a running task and waits briefly for the confirmation.</summary>
+    /// <param name="task">The task to cancel.</param>
+    /// <returns>A task that completes when the agent confirms or the grace period ends.</returns>
+    public async Task CancelAsync(DelegatedTask task)
+    {
+        if (task.State != TaskState.Running)
+        {
+            return;
+        }
+
+        await _client.CancelAsync(task.SessionId).ConfigureAwait(false);
+        await Task.WhenAny(task.Completion, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+
+        // An agent that ignores the cancellation must not keep the task open forever.
+        task.Finish(TaskState.Cancelled, "cancelled", null);
+    }
+
+    private static string Summarize(string prompt)
+    {
+        string line = prompt.Trim().Split('\n', 2)[0].Trim();
+        return line.Length <= 80 ? line : line[..77] + "...";
+    }
+
+    private static string ResolveDirectory(string? workingDirectory)
+    {
+        string directory = string.IsNullOrWhiteSpace(workingDirectory) ? Environment.CurrentDirectory : workingDirectory.Trim();
+        try
+        {
+            directory = Path.GetFullPath(directory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new TaskRequestException($"The working directory '{workingDirectory}' isn't a valid path.");
+        }
+
+        return Directory.Exists(directory)
+            ? directory
+            : throw new TaskRequestException($"The working directory '{directory}' doesn't exist.");
+    }
+
+    private async Task RunAsync(DelegatedTask task, string text)
+    {
+        try
+        {
+            JsonObject outcome = await _client.PromptAsync(task.SessionId, text, CancellationToken.None).ConfigureAwait(false);
+            string stopReason = outcome.Str("stopReason") ?? "end_turn";
+            string? error = outcome["error"] is { } node ? node.Str("message") ?? node.ToJsonString() : null;
+            TaskState state = stopReason switch
+            {
+                "cancelled" => TaskState.Cancelled,
+                "error" or "refusal" => TaskState.Failed,
+                _ => TaskState.Completed,
+            };
+            task.Finish(state, stopReason, error);
+        }
+        catch (JsonRpcException ex)
+        {
+            task.Finish(TaskState.Failed, null, $"The agent returned an error: {ex.Message} (code {ex.Code}).");
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            task.Finish(TaskState.Failed, null, ex.Message);
+        }
+    }
+
+    private void OnUpdate(string sessionId, JsonObject update)
+    {
+        if (_sessions.TryGetValue(sessionId, out Session? session) && session.Current is { State: TaskState.Running } task)
+        {
+            task.Apply(update);
+        }
+    }
+
+    private string? OnPermissionRequest(string sessionId, JsonObject request)
+    {
+        JsonArray? options = request.Arr("options");
+        if (!_sessions.TryGetValue(sessionId, out Session? session) || session.Current is not { State: TaskState.Running } task)
+        {
+            return PermissionPolicy.SelectOption(options, allow: false);
+        }
+
+        // Version 1 sends the tool call in toolCall. Version 2 sends a title and an optional subject.
+        JsonObject? subject = request.Obj("subject");
+        JsonObject? toolCall = request.Obj("toolCall") ?? subject.Obj("toolCall");
+        string? toolCallId = toolCall.Str("toolCallId") ?? subject.Str("toolCallId");
+        ToolCallRecord? known = toolCallId is null ? null : task.FindToolCall(toolCallId);
+        string title = request.Str("title") ?? toolCall.Str("title") ?? known?.Title ?? subject.Str("command") ?? "Unnamed operation";
+
+        string kind = subject.Str("type") == "command" ? "execute" : PermissionPolicy.Classify(toolCall, title);
+        if (kind == "other" && known is not null)
+        {
+            kind = known.Kind;
+        }
+
+        bool allow = PermissionPolicy.Allows(task.Permission, kind);
+        task.RecordPermission(toolCallId, title, kind, allow);
+        Log.Info($"{task.Id}: {(allow ? "allowed" : "denied")} [{kind}] {title}");
+        return PermissionPolicy.SelectOption(options, allow);
+    }
+
+    private void OnDisconnected(string reason)
+    {
+        foreach (DelegatedTask task in _tasks.Values)
+        {
+            task.Finish(TaskState.Failed, null, reason);
+        }
+
+        _sessions.Clear();
+    }
+
+    private sealed class Session(string id, string workingDirectory, JsonObject info)
+    {
+        public string Id { get; } = id;
+
+        public string WorkingDirectory { get; } = workingDirectory;
+
+        public JsonObject Info { get; } = info;
+
+        public PermissionLevel? Permission { get; set; }
+
+        public string? Model { get; set; }
+
+        public DelegatedTask? Current { get; set; }
+    }
+}

@@ -1,0 +1,340 @@
+// A scripted Agent Client Protocol (ACP) agent for the integration tests.
+//
+// Arguments:
+//   --protocol 1|2    The highest protocol version that the agent accepts. Default: 1.
+//   --require-auth    Rejects session/new until the client signs in.
+//   --strict          Rejects an initialize request that offers a newer protocol version.
+//
+// The prompt text selects the behavior of a turn:
+//   EDIT   asks permission for a file edit, then reports the outcome.
+//   RUN    asks permission for a shell command without declaring a tool kind.
+//   SLEEP  works until the client cancels the turn.
+//   FAIL   ends the turn with an error.
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json.Nodes;
+
+int maxProtocol = 1;
+bool requireAuth = false;
+bool strict = false;
+for (int i = 0; i < args.Length; i++)
+{
+    switch (args[i])
+    {
+        case "--protocol":
+            maxProtocol = int.Parse(args[++i]);
+            break;
+        case "--require-auth":
+            requireAuth = true;
+            break;
+        case "--strict":
+            strict = true;
+            break;
+    }
+}
+
+var stdout = Console.OpenStandardOutput();
+var writeLock = new object();
+var pending = new ConcurrentDictionary<long, TaskCompletionSource<JsonNode?>>();
+var cancellations = new ConcurrentDictionary<string, CancellationTokenSource>();
+int protocol = 1;
+bool authenticated = false;
+int sessions = 0;
+long nextId = 0;
+
+Console.Error.WriteLine("fake agent: started");
+using var reader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+while (await reader.ReadLineAsync() is { } line)
+{
+    if (JsonNode.Parse(line) is not JsonObject message)
+    {
+        continue;
+    }
+
+    string? method = (string?)message["method"];
+    if (method is null)
+    {
+        if (message["id"] is { } responseId && pending.TryRemove((long)responseId, out var completion))
+        {
+            completion.TrySetResult(message["result"]?.DeepClone());
+        }
+
+        continue;
+    }
+
+    JsonNode? id = message["id"]?.DeepClone();
+    JsonObject parameters = message["params"] as JsonObject ?? [];
+    switch (method)
+    {
+        case "initialize":
+            int requested = (int)parameters["protocolVersion"]!;
+            if (strict && requested > maxProtocol)
+            {
+                Error(id, -32602, "Unsupported protocol version");
+                break;
+            }
+
+            protocol = Math.Min(requested, maxProtocol);
+            Reply(id, protocol >= 2
+                ? new JsonObject
+                {
+                    ["protocolVersion"] = 2,
+                    ["capabilities"] = new JsonObject { ["session"] = new JsonObject() },
+                    ["info"] = new JsonObject { ["name"] = "fake-agent", ["version"] = "2.0.0" },
+                    ["authMethods"] = new JsonArray(new JsonObject { ["methodId"] = "oauth-personal", ["name"] = "Log in with Google", ["type"] = "agent" }),
+                }
+                : new JsonObject
+                {
+                    ["protocolVersion"] = 1,
+                    ["agentCapabilities"] = new JsonObject { ["loadSession"] = false },
+                    ["agentInfo"] = new JsonObject { ["name"] = "fake-agent", ["version"] = "1.0.0" },
+                    ["authMethods"] = new JsonArray(new JsonObject { ["id"] = "oauth-personal", ["name"] = "Log in with Google" }),
+                });
+            break;
+
+        case "authenticate" when protocol == 1:
+        case "auth/login" when protocol == 2:
+            Console.Error.WriteLine("Open the following link to authenticate the ACP server: https://example.test/signin?code=abc");
+            authenticated = (string?)parameters["methodId"] == "oauth-personal";
+            if (authenticated)
+            {
+                Reply(id, new JsonObject());
+            }
+            else
+            {
+                Error(id, -32602, "Unknown auth method");
+            }
+
+            break;
+
+        case "session/new":
+            if (requireAuth && !authenticated)
+            {
+                Error(id, -32000, "Authentication required");
+                break;
+            }
+
+            var session = new JsonObject { ["sessionId"] = $"sess-{++sessions}" };
+            if (protocol >= 2)
+            {
+                session["configOptions"] = new JsonArray(new JsonObject
+                {
+                    ["configId"] = "model",
+                    ["name"] = "Model",
+                    ["category"] = "model",
+                    ["type"] = "select",
+                    ["currentValue"] = "gemini-fast",
+                    ["options"] = new JsonArray(
+                        new JsonObject { ["value"] = "gemini-fast", ["name"] = "Gemini Fast" },
+                        new JsonObject { ["value"] = "gemini-pro", ["name"] = "Gemini Pro" }),
+                });
+            }
+            else
+            {
+                session["models"] = new JsonObject
+                {
+                    ["currentModelId"] = "gemini-fast",
+                    ["availableModels"] = new JsonArray(
+                        new JsonObject { ["modelId"] = "gemini-fast", ["name"] = "Gemini Fast" },
+                        new JsonObject { ["modelId"] = "gemini-pro", ["name"] = "Gemini Pro" }),
+                };
+            }
+
+            Reply(id, session);
+            break;
+
+        case "session/set_model":
+            Console.Error.WriteLine($"fake agent: model set to {parameters["modelId"]}");
+            Reply(id, new JsonObject());
+            break;
+
+        case "session/set_config_option":
+            Console.Error.WriteLine($"fake agent: {parameters["configId"]} set to {parameters["value"]}");
+            Reply(id, new JsonObject { ["configOptions"] = new JsonArray() });
+            break;
+
+        case "session/prompt":
+            _ = Task.Run(() => RunPromptAsync(id, parameters));
+            break;
+
+        case "session/cancel":
+            if (cancellations.TryGetValue((string)parameters["sessionId"]!, out var source))
+            {
+                source.Cancel();
+            }
+
+            break;
+
+        default:
+            if (id is not null)
+            {
+                Error(id, -32601, $"Method not found: {method}");
+            }
+
+            break;
+    }
+}
+
+async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
+{
+    string sessionId = (string)parameters["sessionId"]!;
+    string text = string.Concat(((JsonArray)parameters["prompt"]!).Select(block => (string?)block!["text"]));
+    using var source = new CancellationTokenSource();
+    cancellations[sessionId] = source;
+    string stopReason = "end_turn";
+
+    if (protocol >= 2)
+    {
+        Reply(id, new JsonObject { ["messageId"] = "user-1" });
+        Update(sessionId, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "running" });
+    }
+
+    try
+    {
+        Chunk(sessionId, "Echo: ");
+        Chunk(sessionId, text);
+
+        if (text.Contains("EDIT"))
+        {
+            bool allowed = await AskAsync(sessionId, "call-edit", "Edit notes.txt", "edit", "/work/notes.txt");
+            Chunk(sessionId, allowed ? "\nThe edit was applied." : "\nThe edit was rejected.");
+        }
+
+        if (text.Contains("RUN"))
+        {
+            bool allowed = await AskAsync(sessionId, "call-run", "Run run_command?", null, null);
+            Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
+        }
+
+        if (text.Contains("SLEEP"))
+        {
+            await Task.Delay(TimeSpan.FromMinutes(5), source.Token);
+        }
+
+        if (text.Contains("FAIL"))
+        {
+            if (protocol >= 2)
+            {
+                Update(sessionId, new JsonObject
+                {
+                    ["sessionUpdate"] = "state_update",
+                    ["state"] = "idle",
+                    ["stopReason"] = "error",
+                    ["error"] = new JsonObject { ["code"] = -32603, ["message"] = "The model is overloaded" },
+                });
+            }
+            else
+            {
+                Error(id, -32603, "The model is overloaded");
+            }
+
+            return;
+        }
+    }
+    catch (OperationCanceledException)
+    {
+        stopReason = "cancelled";
+    }
+    finally
+    {
+        cancellations.TryRemove(sessionId, out _);
+    }
+
+    if (protocol >= 2)
+    {
+        Update(sessionId, new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["stopReason"] = stopReason });
+    }
+    else
+    {
+        Reply(id, new JsonObject { ["stopReason"] = stopReason });
+    }
+}
+
+async Task<bool> AskAsync(string sessionId, string toolCallId, string title, string? kind, string? path)
+{
+    var call = new JsonObject { ["toolCallId"] = toolCallId, ["title"] = title, ["status"] = "pending" };
+    if (kind is not null)
+    {
+        call["kind"] = kind;
+    }
+
+    if (path is not null)
+    {
+        call["locations"] = new JsonArray(new JsonObject { ["path"] = path });
+    }
+
+    var announcement = (JsonObject)call.DeepClone();
+    announcement["sessionUpdate"] = protocol >= 2 ? "tool_call_update" : "tool_call";
+    Update(sessionId, announcement);
+
+    var request = new JsonObject
+    {
+        ["sessionId"] = sessionId,
+        ["options"] = new JsonArray(
+            new JsonObject { ["optionId"] = "yes-always", ["name"] = "Always allow", ["kind"] = "allow_always" },
+            new JsonObject { ["optionId"] = "yes", ["name"] = "Allow", ["kind"] = "allow_once" },
+            new JsonObject { ["optionId"] = "no", ["name"] = "Deny", ["kind"] = "reject_once" }),
+    };
+
+    if (protocol >= 2)
+    {
+        request["title"] = title;
+        request["subject"] = new JsonObject { ["type"] = "tool_call", ["toolCall"] = new JsonObject { ["toolCallId"] = toolCallId } };
+    }
+    else
+    {
+        request["toolCall"] = new JsonObject { ["toolCallId"] = toolCallId };
+    }
+
+    JsonNode? answer = await RequestAsync("session/request_permission", request);
+    bool allowed = (string?)answer?["outcome"]?["optionId"] == "yes";
+    Update(sessionId, new JsonObject
+    {
+        ["sessionUpdate"] = "tool_call_update",
+        ["toolCallId"] = toolCallId,
+        ["status"] = allowed ? "completed" : "failed",
+    });
+    return allowed;
+}
+
+void Chunk(string sessionId, string text)
+{
+    var update = new JsonObject
+    {
+        ["sessionUpdate"] = "agent_message_chunk",
+        ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+    };
+    if (protocol >= 2)
+    {
+        update["messageId"] = "agent-1";
+    }
+
+    Update(sessionId, update);
+}
+
+void Update(string sessionId, JsonObject update) =>
+    Send(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "session/update", ["params"] = new JsonObject { ["sessionId"] = sessionId, ["update"] = update } });
+
+Task<JsonNode?> RequestAsync(string method, JsonObject parameters)
+{
+    long requestId = Interlocked.Increment(ref nextId);
+    var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    pending[requestId] = completion;
+    Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = requestId, ["method"] = method, ["params"] = parameters });
+    return completion.Task;
+}
+
+void Reply(JsonNode? id, JsonObject result) => Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id?.DeepClone(), ["result"] = result });
+
+void Error(JsonNode? id, int code, string message) =>
+    Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id?.DeepClone(), ["error"] = new JsonObject { ["code"] = code, ["message"] = message } });
+
+void Send(JsonObject message)
+{
+    byte[] bytes = Encoding.UTF8.GetBytes(message.ToJsonString() + "\n");
+    lock (writeLock)
+    {
+        stdout.Write(bytes);
+        stdout.Flush();
+    }
+}

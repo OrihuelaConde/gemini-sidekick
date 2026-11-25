@@ -1,0 +1,13 @@
+{
+  "name": "gemini-sidekick",
+  "version": "0.1.0",
+  "description": "Delegate tasks from Claude to Google Gemini models through the Antigravity ACP agent.",
+  "author": { "name": "OrihuelaConde" },
+  "keywords": ["gemini", "antigravity", "acp", "delegation"],
+  "mcpServers": {
+    "gemini": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/server/gemini-sidekick.exe",
+      "args": []
+    }
+  }
+}

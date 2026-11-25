@@ -1,0 +1,137 @@
+using System.Text.Json.Nodes;
+
+namespace GeminiSidekick.Mcp;
+
+/// <summary>Defines the MCP tools that the server exposes and their input schemas.</summary>
+public static class ToolCatalog
+{
+    public const string Delegate = "gemini_delegate";
+    public const string TaskStatus = "gemini_task_status";
+    public const string TaskCancel = "gemini_task_cancel";
+    public const string Status = "gemini_status";
+
+    /// <summary>Builds the <c>tools</c> array for the <c>tools/list</c> response.</summary>
+    /// <param name="settings">The process-wide configuration, which supplies the documented defaults.</param>
+    /// <returns>The tool definitions.</returns>
+    public static JsonArray Build(Settings settings)
+    {
+        string defaultPermission = Settings.PermissionName(settings.DefaultPermission);
+        int defaultWait = (int)settings.DefaultWait.TotalSeconds;
+
+        return new JsonArray(
+            Tool(
+                Delegate,
+                "Delegate a task to Gemini",
+                "Delegates a self-contained task to a Google Gemini model that runs as an autonomous coding agent " +
+                "(Google Antigravity) on this computer. Gemini has its own tools to read, search, and edit files, run " +
+                "commands, and browse the web inside the working directory. Use it for a second opinion, a code review, " +
+                "research, or to hand off an implementation task. Gemini doesn't see this conversation, so the task " +
+                "text must contain every detail, path, and constraint it needs, and say what to report back. " +
+                "By default the call waits for the result. If the wait times out, the task keeps running and the " +
+                "result is available through gemini_task_status. The first call can take up to a minute while the " +
+                "agent starts.",
+                $$"""
+                {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "type": "string",
+                      "description": "The complete instructions for Gemini. Write them for a capable engineer who has no other context."
+                    },
+                    "title": {
+                      "type": "string",
+                      "description": "A short label for the task, shown in status reports."
+                    },
+                    "cwd": {
+                      "type": "string",
+                      "description": "The absolute path of the directory where Gemini works. Defaults to the server's working directory, which is normally the current project. Ignored when sessionId is set."
+                    },
+                    "permission": {
+                      "type": "string",
+                      "enum": ["read-only", "accept-edits", "full-access"],
+                      "description": "What Gemini may do without asking. read-only: read, search, and fetch web pages. accept-edits: also create, edit, and delete files. full-access: also run shell commands. Defaults to {{defaultPermission}}. Pick the narrowest level that fits the task."
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "The Gemini model to use, matched against the names that the agent offers (see gemini_status). Defaults to the agent's current model."
+                    },
+                    "sessionId": {
+                      "type": "string",
+                      "description": "The session of an earlier task, to send a follow-up that keeps Gemini's conversation context. Omit it to start a new conversation."
+                    },
+                    "mode": {
+                      "type": "string",
+                      "enum": ["wait", "async"],
+                      "description": "wait (default): block until Gemini finishes or timeoutSeconds elapses. async: return immediately with a taskId, so that other work can continue in parallel."
+                    },
+                    "timeoutSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 3600,
+                      "description": "The longest time to wait in wait mode. Defaults to {{defaultWait}}. A timeout doesn't cancel the task."
+                    }
+                  },
+                  "required": ["task"]
+                }
+                """,
+                readOnly: false),
+            Tool(
+                TaskStatus,
+                "Check a Gemini task",
+                "Returns the state of a delegated task: its progress, tool activity, and Gemini's output. " +
+                "Set waitSeconds to block until the task finishes instead of polling.",
+                """
+                {
+                  "type": "object",
+                  "properties": {
+                    "taskId": { "type": "string", "description": "The identifier that gemini_delegate returned." },
+                    "waitSeconds": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 3600,
+                      "description": "The longest time to wait for the task to finish. Defaults to 0, which returns the current state immediately."
+                    }
+                  },
+                  "required": ["taskId"]
+                }
+                """,
+                readOnly: true),
+            Tool(
+                TaskCancel,
+                "Cancel a Gemini task",
+                "Stops a running delegated task. File changes that Gemini already made stay in place.",
+                """
+                {
+                  "type": "object",
+                  "properties": {
+                    "taskId": { "type": "string", "description": "The identifier that gemini_delegate returned." }
+                  },
+                  "required": ["taskId"]
+                }
+                """,
+                readOnly: false),
+            Tool(
+                Status,
+                "Gemini Sidekick status",
+                "Reports whether the Antigravity agent is installed and reachable, the available Gemini models, " +
+                "the configuration in effect, and every task of this session. Use it to diagnose a failed delegation.",
+                """
+                { "type": "object", "properties": {} }
+                """,
+                readOnly: true));
+    }
+
+    private static JsonObject Tool(string name, string title, string description, string schema, bool readOnly) => new()
+    {
+        ["name"] = name,
+        ["title"] = title,
+        ["description"] = description,
+        ["inputSchema"] = JsonNode.Parse(schema),
+        ["annotations"] = new JsonObject
+        {
+            ["title"] = title,
+            ["readOnlyHint"] = readOnly,
+            ["openWorldHint"] = true,
+        },
+    };
+}
