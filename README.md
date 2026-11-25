@@ -27,7 +27,7 @@ If you use Gemini Sidekick with the `oauth-personal` sign-in, you accept the ris
 ## Requirements
 
 - Windows 10 or Windows 11, x64.
-- The [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) with ACP support. To check it, run `agy acp --help`.
+- The [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) with ACP support, version 1.5 or later. To check it, run `agy acp --help`. The Antigravity desktop app doesn't include the CLI.
 - A completed sign-in in the Antigravity CLI.
 - To build from source: the .NET 10 SDK and the **Desktop development with C++** workload of Visual Studio, which Native AOT uses to link the executable.
 
@@ -140,7 +140,7 @@ The server reads its configuration from environment variables. Set them in your 
 
 ## Troubleshoot
 
-- **`Could not find 'agy' on PATH`:** Claude Desktop and Claude Code don't always inherit your terminal's `PATH`. Set `GEMINI_SIDEKICK_AGY_PATH` to the output of `where.exe agy`.
+- **`Could not find 'agy' on PATH`:** Claude Desktop and Claude Code don't always inherit your terminal's `PATH`. Set `GEMINI_SIDEKICK_AGY_PATH` to the output of `where.exe agy`. If `agy` isn't on `PATH`, the server falls back to the copy that T3 Code installs under `%USERPROFILE%\.t3\tools\antigravity-acp`.
 - **The first delegation is slow:** The agent starts on the first task and stays running for the rest of the session. A cold start can take up to a minute.
 - **Sign-in errors:** Complete the Google sign-in in the browser window that Antigravity opens, then retry. Alternatively, run `agy acp --login` in a terminal.
 - **Unexpected behavior:** Set `GEMINI_SIDEKICK_LOG_LEVEL` to `trace` and `GEMINI_SIDEKICK_LOG_FILE` to a file path. The log records every JSON-RPC message of both protocols. The agent writes its own log to `%USERPROFILE%\.gemini\antigravity-cli\log`.

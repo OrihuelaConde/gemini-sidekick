@@ -96,6 +96,47 @@ public sealed class AgentProcess : IDisposable
         return null;
     }
 
+    /// <summary>Finds the agent executable on <c>PATH</c> and, failing that, in the places where other tools install it.</summary>
+    /// <param name="command">A command name or a path.</param>
+    /// <returns>The full path, or <see langword="null"/> if no copy is found.</returns>
+    /// <remarks>
+    /// The fallback applies only to the bare <c>agy</c> command. ACP clients that install agents from the ACP
+    /// Registry, such as T3 Code, keep a private copy of the official binary that isn't on <c>PATH</c>.
+    /// </remarks>
+    public static string? Locate(string command)
+    {
+        if (Resolve(command) is { } path)
+        {
+            return path;
+        }
+
+        string name = command.Trim().Trim('"');
+        if (!name.Equals("agy", StringComparison.OrdinalIgnoreCase) && !name.Equals("agy.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string fileName = OperatingSystem.IsWindows() ? "agy.exe" : "agy";
+        string registryTools = Path.Combine(home, ".t3", "tools", "antigravity-acp");
+        try
+        {
+            if (!Directory.Exists(registryTools))
+            {
+                return null;
+            }
+
+            // Each installed version has its own directory. Take the most recent one.
+            return Directory.EnumerateFiles(registryTools, fileName, SearchOption.AllDirectories)
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .FirstOrDefault();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>Starts the agent process with redirected standard streams.</summary>
     /// <param name="command">The command name or path of the agent executable.</param>
     /// <param name="arguments">The arguments to pass to the executable.</param>
@@ -103,7 +144,7 @@ public sealed class AgentProcess : IDisposable
     /// <exception cref="FileNotFoundException">The command isn't found.</exception>
     public static AgentProcess Start(string command, IReadOnlyList<string> arguments)
     {
-        string path = Resolve(command)
+        string path = Locate(command)
             ?? throw new FileNotFoundException($"Could not find '{command}' on PATH. Install the Antigravity CLI, or set GEMINI_SIDEKICK_AGY_PATH to the full path of the executable.");
 
         var info = new ProcessStartInfo

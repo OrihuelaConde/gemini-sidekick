@@ -246,7 +246,11 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
     }
     else
     {
-        Reply(id, new JsonObject { ["stopReason"] = stopReason });
+        Reply(id, new JsonObject
+        {
+            ["stopReason"] = stopReason,
+            ["usage"] = new JsonObject { ["inputTokens"] = 120, ["outputTokens"] = 30 },
+        });
     }
 }
 

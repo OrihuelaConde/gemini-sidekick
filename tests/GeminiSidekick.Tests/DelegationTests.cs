@@ -28,6 +28,10 @@ public sealed class DelegationTests
         Assert.Contains("COMPLETED", text);
         Assert.Contains("Echo: Working directory for this task:", text);
         Assert.Contains("Say hello", text);
+        if (agentArguments.StartsWith("--protocol 1"))
+        {
+            Assert.Contains("Token usage: 120 input, 30 output.", text);
+        }
     }
 
     [Theory]

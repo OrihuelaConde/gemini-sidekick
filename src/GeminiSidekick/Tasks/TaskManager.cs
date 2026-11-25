@@ -181,6 +181,11 @@ public sealed class TaskManager
                 "error" or "refusal" => TaskState.Failed,
                 _ => TaskState.Completed,
             };
+            if (outcome.Obj("usage") is { } usage && usage.Num("inputTokens") is { } input && usage.Num("outputTokens") is { } output)
+            {
+                task.AddNote($"Token usage: {input:0} input, {output:0} output.");
+            }
+
             task.Finish(state, stopReason, error);
         }
         catch (JsonRpcException ex)

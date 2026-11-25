@@ -35,7 +35,7 @@ public static class Doctor
         Console.WriteLine($"Gemini Sidekick {Program.Version}");
         Console.WriteLine($"Agent command: {settings.AgentCommand} {string.Join(' ', settings.AgentArguments)}");
 
-        string? path = AgentProcess.Resolve(settings.AgentCommand);
+        string? path = AgentProcess.Locate(settings.AgentCommand);
         if (path is null)
         {
             Console.WriteLine($"[FAIL] '{settings.AgentCommand}' isn't on PATH. Install the Antigravity CLI or set GEMINI_SIDEKICK_AGY_PATH.");
@@ -43,6 +43,10 @@ public static class Doctor
         }
 
         Console.WriteLine($"[ OK ] Found the agent executable: {path}");
+        if (AgentProcess.Resolve(settings.AgentCommand) is null)
+        {
+            Console.WriteLine("       It isn't on PATH. This copy belongs to another ACP client and moves when that client updates.");
+        }
 
         await using var client = new AcpClient(settings);
         var tasks = new TaskManager(client, settings);

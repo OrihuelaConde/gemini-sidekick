@@ -139,7 +139,8 @@ public sealed class AcpClient : IAsyncDisposable
     /// <param name="text">The prompt text.</param>
     /// <param name="cancellationToken">A token that abandons the wait. It doesn't cancel the turn on the agent.</param>
     /// <returns>
-    /// An object with the <c>stopReason</c> of the turn and, when the agent reports one, the <c>error</c> that ended it.
+    /// An object with the <c>stopReason</c> of the turn and, when the agent reports them, the <c>error</c> that ended it
+    /// and the token <c>usage</c>.
     /// </returns>
     public async Task<JsonObject> PromptAsync(string sessionId, string text, CancellationToken cancellationToken)
     {
@@ -159,7 +160,13 @@ public sealed class AcpClient : IAsyncDisposable
             if (result.Str("stopReason") is { } stopReason)
             {
                 // Version 1 reports the end of the turn in the response.
-                return new JsonObject { ["stopReason"] = stopReason };
+                var outcome = new JsonObject { ["stopReason"] = stopReason };
+                if (result.Obj("usage") is { } usage)
+                {
+                    outcome["usage"] = usage.DeepClone();
+                }
+
+                return outcome;
             }
 
             // Version 2 acknowledges the prompt and reports the end of the turn with an idle state update.
