@@ -29,6 +29,14 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { throw 'The tests failed.' }
 }
 
+# The vcvarsall.bat of Visual Studio 2026 calls vswhere.exe by name. When vswhere.exe isn't on
+# PATH, the error text ends up in the linker path that the Native AOT targets build, and the
+# link step fails with exit code 123.
+$vsInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+if ((Test-Path (Join-Path $vsInstaller 'vswhere.exe')) -and -not (Get-Command vswhere.exe -ErrorAction SilentlyContinue)) {
+    $env:Path = "$vsInstaller;$env:Path"
+}
+
 dotnet publish (Join-Path $root 'src\GeminiSidekick') -c Release -r $Runtime -o $publish
 if ($LASTEXITCODE -ne 0) { throw 'The Native AOT publish failed. It requires the "Desktop development with C++" workload of Visual Studio.' }
 
