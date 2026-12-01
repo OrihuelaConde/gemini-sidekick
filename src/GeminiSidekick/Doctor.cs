@@ -45,7 +45,10 @@ public static class Doctor
         Console.WriteLine($"[ OK ] Found the agent executable: {path}");
         if (AgentProcess.Resolve(settings.AgentCommand) is null)
         {
-            Console.WriteLine("       It isn't on PATH. This copy belongs to T3 Code and moves when T3 Code updates. Install the Antigravity CLI for a stable setup.");
+            bool fromT3Code = path.Contains($"{Path.DirectorySeparatorChar}.t3{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase);
+            Console.WriteLine(fromT3Code
+                ? "       It isn't on PATH. This copy belongs to T3 Code and moves when T3 Code updates. Install the Antigravity CLI for a stable setup."
+                : "       It isn't on PATH. The server found it in the Antigravity installer's default folder.");
         }
 
         await using var client = new AcpClient(settings);

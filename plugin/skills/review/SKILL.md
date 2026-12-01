@@ -18,9 +18,8 @@ Ask Gemini for an independent code review with the `gemini_delegate` tool of the
 
 ## If the Gemini Sidekick tools aren't available
 
-The skill doesn't include the server. If no `gemini_delegate` tool is available, don't try to reach Gemini another way. Tell the user that Gemini Sidekick isn't connected, and give them these steps:
+If no `gemini_delegate` tool is available, don't try to reach Gemini another way. Tell the user that the Gemini Sidekick server isn't connected, and give them these steps:
 
 1. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), and run `agy` once to sign in.
-2. Download Gemini Sidekick for their system from the [install table](https://github.com/OrihuelaConde/gemini-sidekick#install).
-3. In Claude Desktop, open the downloaded `.mcpb` file and click **Install**. In Claude Code, extract the archive and run `claude mcp add gemini-sidekick -- PATH_TO_EXECUTABLE`.
-4. Start a new session and ask again.
+2. In Claude Code, run `/mcp` and check the `gemini` server of the `gemini-sidekick` plugin. If it failed to start, run `/reload-plugins`.
+3. In Claude Desktop, install the extension for their system from the [install table](https://github.com/OrihuelaConde/gemini-sidekick#install).

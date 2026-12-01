@@ -75,3 +75,37 @@ jobs:
         run: |
           pwsh packaging/mcpb/pack.ps1 -Rid ${{ matrix.rid }} -PublishDir out -OutDir dist
           Get-ChildItem out, dist -File | Select-Object Name, Length | Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.rid }}
+          path: |
+            out/gemini-sidekick
+            out/gemini-sidekick.exe
+          if-no-files-found: error
+
+  # Assembles the plugin that carries the server for every system, and starts the server through
+  # the plugin's launcher.
+  plugin:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bin
+
+      - name: Assemble the plugin
+        run: |
+          for dir in bin/bin-*; do mv "$dir" "bin/${dir#bin/bin-}"; done
+          packaging/plugin/assemble.sh bin plugin-out
+          plugin-out/server/gemini-sidekick --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: plugin-out
+          include-hidden-files: true
+          if-no-files-found: error

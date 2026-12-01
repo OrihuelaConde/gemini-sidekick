@@ -13,4 +13,4 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - Permission levels `read-only`, `accept-edits`, and `full-access`, which decide how the server answers the agent's permission requests.
 - `doctor` command that checks the Antigravity installation and sign-in.
 - Native executables and Claude Desktop extensions (`.mcpb`) for Windows, macOS, and Linux, on x64 and arm64.
-- Claude Code plugin with the `delegate` and `review` skills.
+- Claude Code plugin with the server for every system and the `delegate` and `review` skills.

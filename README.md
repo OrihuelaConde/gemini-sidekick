@@ -22,10 +22,10 @@ Claude Code or Claude Desktop
 
 Before you install Gemini Sidekick, install the Antigravity CLI and sign in, as described in [Requirements](#requirements).
 
-Find your system in the following table, and download the file for the app where you use Claude. Each link downloads the file from the latest release.
+In Claude Code, install the plugin, as described in [Claude Code](#claude-code). For Claude Desktop, find your system in the following table and download the extension. The last column has the executable on its own, to register the server yourself. Each link downloads the file from the latest release.
 
-| System | Claude Desktop | Claude Code |
-|--------|----------------|-------------|
+| System | Claude Desktop | Executable only |
+|--------|----------------|-----------------|
 | Windows (x64) | [Download (.mcpb)][win-x64-mcpb] | [Download (.zip)][win-x64-zip] |
 | Windows (arm64) | [Download (.mcpb)][win-arm64-mcpb] | [Download (.zip)][win-arm64-zip] |
 | macOS with Apple Silicon | [Download (.mcpb)][osx-arm64-mcpb] | [Download (.tar.gz)][osx-arm64-tgz] |
@@ -63,24 +63,7 @@ To add Gemini Sidekick to Claude Desktop, install its extension:
 
 ### Claude Code
 
-To add Gemini Sidekick to Claude Code, register the executable as an MCP server:
-
-1. Download the archive for your system from the table in [Install](#install), and extract it to a folder that you keep.
-2. Run the following command:
-
-   ```bash
-   claude mcp add gemini-sidekick -- PATH_TO_EXECUTABLE
-   ```
-
-   Replace `PATH_TO_EXECUTABLE` with the full path of `gemini-sidekick` (or `gemini-sidekick.exe` on Windows) in that folder.
-
-3. Run `/mcp` in a session and confirm that the `gemini-sidekick` server is connected.
-
-### The skills
-
-The skills are optional. The server works without them, but they tell Claude how to write a task for Gemini, which permission level to choose, and what to tell you when the server isn't reachable.
-
-To add the skills to Claude Code, install the `gemini-sidekick` plugin from the `orihuelaconde` marketplace. First, add the marketplace:
+To add Gemini Sidekick to Claude Code, install the `gemini-sidekick` plugin from the `orihuelaconde` marketplace. The plugin includes the server for your system and two skills, so there's nothing to download. First, add the marketplace:
 
 ```bash
 claude plugin marketplace add OrihuelaConde/claude-plugins
@@ -92,7 +75,22 @@ Then install the plugin:
 claude plugin install gemini-sidekick@orihuelaconde
 ```
 
-The plugin carries only the skills. It doesn't include or start the server.
+To confirm that the server is connected, run `/mcp` in a session and look for `plugin:gemini-sidekick:gemini`.
+
+The skills tell Claude how to write a task for Gemini and which permission level to choose. The server works without them.
+
+### Claude Code without the plugin
+
+To register only the server, without the skills, follow these steps:
+
+1. Download the archive for your system from the table in [Install](#install), and extract it to a folder that you keep.
+2. Run the following command:
+
+   ```bash
+   claude mcp add gemini-sidekick -- PATH_TO_EXECUTABLE
+   ```
+
+   Replace `PATH_TO_EXECUTABLE` with the full path of `gemini-sidekick` (or `gemini-sidekick.exe` on Windows) in that folder.
 
 ### Check the setup
 
@@ -112,7 +110,7 @@ gemini-sidekick doctor --prompt "Say hello in one sentence"
 
 ## Use
 
-Ask Claude to delegate in plain language, for example "ask Gemini to review this diff" or "have Gemini investigate why the import job is slow". The optional plugin adds two skills to Claude Code:
+Ask Claude to delegate in plain language, for example "ask Gemini to review this diff" or "have Gemini investigate why the import job is slow". The plugin adds two skills to Claude Code:
 
 | Skill | Purpose |
 |---|---|
@@ -146,7 +144,7 @@ The server always answers with a one-time option, so a decision never outlives i
 
 ## Configure
 
-The server reads its configuration from environment variables. In Claude Desktop, the extension's settings cover the agent path, the default permission level, and the default model. In Claude Code, add a variable to the registration command, for example `claude mcp add gemini-sidekick -e GEMINI_SIDEKICK_DEFAULT_PERMISSION=accept-edits -- PATH_TO_EXECUTABLE`.
+The server reads its configuration from environment variables. In Claude Desktop, the extension's settings cover the agent path, the default permission level, and the default model. In Claude Code, set them in your user environment, because the plugin's server inherits the environment of Claude Code.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -185,20 +183,26 @@ The server collects no telemetry and keeps tasks only in memory. It writes a log
 ## Requirements
 
 - Windows 10 or later, macOS, or Linux, on an x64 or arm64 processor.
-- The [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) for your system, with ACP support. To check it, run `agy acp --help`. The Antigravity desktop app doesn't include the CLI. On macOS and Linux, the following command installs it:
+- The [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) for your system, with ACP support. The Antigravity desktop app doesn't include the CLI. To install it on macOS or Linux, run the following command:
 
   ```bash
   curl -fsSL https://antigravity.google/cli/install.sh | bash
   ```
 
-  For Windows, the Antigravity quickstart has the PowerShell command.
+  To install it on Windows, run the following command in PowerShell:
+
+  ```powershell
+  irm https://antigravity.google/cli/install.ps1 | iex
+  ```
+
+  To check the installation, run `agy acp --help`.
 - A completed sign-in in the Antigravity CLI. To sign in, run `agy` once, or run `agy acp --login`.
 
 Gemini Sidekick has been verified with `agy` 1.5.14 on Windows x64. The builds for the other systems pass the same tests against a scripted agent.
 
 ## Troubleshoot
 
-- **`Could not find 'agy' on PATH`:** Claude Desktop and Claude Code don't always inherit your terminal's `PATH`. Set `GEMINI_SIDEKICK_AGY_PATH`, or the agent path in the extension's settings, to the full path of the executable. To find it, run `where.exe agy` on Windows or `which agy` on macOS and Linux.
+- **`Could not find 'agy'`:** The server looks for `agy` on the `PATH`, and then in the folder where the Antigravity installer puts it: `%LOCALAPPDATA%\agy\bin` on Windows, and `~/.local/bin` on macOS and Linux. If your copy is elsewhere, set `GEMINI_SIDEKICK_AGY_PATH`, or the agent path in the extension's settings, to the full path of the executable. To find it, run `where.exe agy` on Windows or `which agy` on macOS and Linux.
 - **The first delegation is slow:** The agent starts on the first task and stays running for the rest of the session. A cold start can take up to a minute.
 - **Sign-in errors:** Complete the Google sign-in in the browser window that Antigravity opens, then retry. Alternatively, run `agy acp --login` in a terminal.
 - **Unexpected behavior:** Set `GEMINI_SIDEKICK_LOG_LEVEL` to `trace` and `GEMINI_SIDEKICK_LOG_FILE` to a file path. The log records every JSON-RPC message of both protocols. The agent writes its own log under `.gemini/antigravity-cli/log` in your home directory.
@@ -223,7 +227,8 @@ The source is organized as follows:
 | `src/GeminiSidekick/Tasks` | Task registry, permission policy, and result rendering |
 | `tests/FakeAcpAgent` | Scripted ACP agent that speaks versions 1 and 2 |
 | `tests/GeminiSidekick.Tests` | Integration tests that drive the server over MCP |
-| `plugin` | Claude Code plugin: manifest and skills, with no code |
+| `plugin` | Claude Code plugin: manifest and skills |
+| `packaging/plugin` | Launcher and script that add the server for every system to the plugin |
 | `packaging/mcpb` | Manifest and pack script of the Claude Desktop extension |
 
 ## Build from source
@@ -241,6 +246,8 @@ dotnet publish src/GeminiSidekick -c Release -r win-x64 -o out
 ```bash
 pwsh packaging/mcpb/pack.ps1 -Rid win-x64 -PublishDir out
 ```
+
+The `dist` branch holds the plugin as Claude Code installs it. A workflow rebuilds it from each published release: the content of `plugin`, plus the executables and the MCP configuration that starts them.
 
 Replace `win-x64` with the runtime identifier of your system: `win-arm64`, `osx-arm64`, `osx-x64`, `linux-x64`, or `linux-arm64`. Native AOT builds only for the system it runs on.
 

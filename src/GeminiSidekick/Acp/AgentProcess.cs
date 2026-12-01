@@ -100,9 +100,10 @@ public sealed class AgentProcess : IDisposable
     /// <param name="command">A command name or a path.</param>
     /// <returns>The full path, or <see langword="null"/> if no copy is found.</returns>
     /// <remarks>
-    /// The Antigravity CLI on <c>PATH</c> is the supported setup. The fallback is a convenience for computers
-    /// where T3 Code installed the official binary from the ACP Registry, which doesn't put it on <c>PATH</c>.
-    /// It applies only to the bare <c>agy</c> command.
+    /// The Antigravity CLI on <c>PATH</c> is the supported setup. Claude Desktop and Claude Code don't always
+    /// inherit the terminal's <c>PATH</c>, so the search continues in the directory where the official
+    /// installer puts the CLI. The last resort is a convenience for computers where T3 Code installed the
+    /// official binary from the ACP Registry. The fallbacks apply only to the bare <c>agy</c> command.
     /// </remarks>
     public static string? Locate(string command)
     {
@@ -119,6 +120,16 @@ public sealed class AgentProcess : IDisposable
 
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string fileName = OperatingSystem.IsWindows() ? "agy.exe" : "agy";
+
+        // The official installer's default location: %LOCALAPPDATA%\agy\bin on Windows, ~/.local/bin elsewhere.
+        string installed = OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "agy", "bin", fileName)
+            : Path.Combine(home, ".local", "bin", fileName);
+        if (File.Exists(installed))
+        {
+            return installed;
+        }
+
         string registryTools = Path.Combine(home, ".t3", "tools", "antigravity-acp");
         try
         {

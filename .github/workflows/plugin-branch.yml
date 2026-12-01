@@ -1,0 +1,64 @@
+# Publishes the plugin, with the server for every system, to the dist branch when a release is
+# published. The plugin marketplace and the plugin directory install the plugin from that branch,
+# so the source branches never carry executables.
+name: plugin-branch
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    # A prerelease isn't the latest release, so the branch stays on the last stable one.
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Download the release's executables
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download "$TAG" --dir assets --pattern 'gemini-sidekick-*.tar.gz' --pattern 'gemini-sidekick-*.zip' --pattern SHA256SUMS.txt
+          (cd assets && sha256sum --check --ignore-missing SHA256SUMS.txt)
+          for rid in linux-x64 linux-arm64 osx-x64 osx-arm64; do
+            mkdir -p "bin/$rid"
+            tar -xzf assets/gemini-sidekick-*-"$rid".tar.gz -C "bin/$rid" ./gemini-sidekick
+          done
+          mkdir -p bin/win-x64
+          unzip -qjo assets/gemini-sidekick-*-win-x64.zip gemini-sidekick.exe -d bin/win-x64
+
+      - name: Assemble the plugin
+        run: |
+          packaging/plugin/assemble.sh bin "$RUNNER_TEMP/plugin"
+          "$RUNNER_TEMP/plugin/server/gemini-sidekick" --version
+
+      - name: Push the plugin to the dist branch
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git fetch origin dist; then
+            git switch --detach FETCH_HEAD
+            git switch -c dist
+          else
+            git switch --orphan dist
+          fi
+          # The branch holds only the plugin: replace its whole content with this release's.
+          git rm -rfq --ignore-unmatch .
+          git clean -fdxq
+          cp -R "$RUNNER_TEMP/plugin/." .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The dist branch already holds the plugin of $TAG."
+            exit 0
+          fi
+          git commit -q -m "Gemini Sidekick ${TAG#v}"
+          git push origin dist
