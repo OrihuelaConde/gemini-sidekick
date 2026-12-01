@@ -451,12 +451,15 @@ public sealed class AcpClient : IAsyncDisposable
             EnforcementSettingsPath = AgentProcess.PrepareDataDirectory(dataDirectory);
             if (EnforcementSettingsPath is null)
             {
-                Log.Warn($"Could not write the agent settings under ~/.gemini/{dataDirectory}. The agent runs with its own settings, and it may edit files without asking.");
+                // Starting the agent anyway would run the task with the user's own agent settings, where no
+                // permission level can stop an edit.
+                throw new IOException(
+                    $"Could not prepare the agent data directory '{dataDirectory}' under ~/.gemini, so no task was started. "
+                    + "Use a plain folder name that Antigravity doesn't already use, and check that its settings.json holds a JSON object and that the folder is writable. "
+                    + "To run with Antigravity's own settings and without that safeguard, set GEMINI_SIDEKICK_AGY_DATA_DIR=none.");
             }
-            else
-            {
-                arguments.AddRange(["--app-data-dir", dataDirectory]);
-            }
+
+            arguments.AddRange(["--app-data-dir", dataDirectory]);
         }
 
         AgentProcess process = AgentProcess.Start(_settings.AgentCommand, arguments);

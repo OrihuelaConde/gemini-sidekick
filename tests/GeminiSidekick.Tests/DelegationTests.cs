@@ -255,6 +255,47 @@ public sealed class DelegationTests
     }
 
     [Theory]
+    [InlineData("antigravity-cli", null)]
+    [InlineData("Antigravity", null)]
+    [InlineData("../elsewhere", null)]
+    [InlineData("nested/dir", null)]
+    [InlineData("sidekick-test", "[1, 2]")]
+    public async Task StartsNoTaskWhenTheAgentDataDirectoryCannotBePrepared(string name, string? existingSettings)
+    {
+        string home = Directory.CreateTempSubdirectory("gemini-sidekick-home").FullName;
+        try
+        {
+            string userSettings = Path.Combine(home, ".gemini", "antigravity-cli", "settings.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(userSettings)!);
+            File.WriteAllText(userSettings, """{"theme":"dark"}""");
+            if (existingSettings is not null)
+            {
+                string path = Path.Combine(home, ".gemini", name, "settings.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, existingSettings);
+            }
+
+            var environment = new Dictionary<string, string>
+            {
+                ["GEMINI_SIDEKICK_AGY_DATA_DIR"] = name,
+                ["HOME"] = home,
+                ["USERPROFILE"] = home,
+            };
+            await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", environment);
+            (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "ARGS", ["cwd"] = WorkingDirectory });
+
+            Assert.True(isError);
+            Assert.Contains("Could not prepare the agent data directory", text);
+            Assert.Equal("""{"theme":"dark"}""", File.ReadAllText(userSettings));
+            Assert.False(Directory.Exists(Path.Combine(home, "elsewhere")));
+        }
+        finally
+        {
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
+    [Theory]
     [InlineData("git status", true)]
     [InlineData("git diff main...HEAD -- src", true)]
     [InlineData("ls -la src && cat README.md", true)]

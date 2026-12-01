@@ -151,12 +151,17 @@ public sealed class AgentProcess : IDisposable
         }
     }
 
+    private static readonly HashSet<string> ReservedDataDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "antigravity", "antigravity-cli", "antigravity-browser-profile", "config", "tmp",
+    };
+
     /// <summary>
     /// Creates the agent data directory that the server manages, with a settings file that makes
     /// Antigravity ask for permission before every edit and command.
     /// </summary>
     /// <param name="name">The name of the directory under <c>~/.gemini</c>.</param>
-    /// <returns>The path of the settings file, or <see langword="null"/> if it can't be written.</returns>
+    /// <returns>The path of the settings file, or <see langword="null"/> if the name isn't allowed or the file can't be written.</returns>
     /// <remarks>
     /// Antigravity reads <c>toolPermission</c> only from the settings file of its data directory. A
     /// directory of the server's own keeps the setting away from the user's interactive sessions, while
@@ -165,6 +170,13 @@ public sealed class AgentProcess : IDisposable
     /// </remarks>
     public static string? PrepareDataDirectory(string name)
     {
+        // The directory must be the server's own: never one that Antigravity uses for the user, nor a path
+        // that leaves ~/.gemini.
+        if (!IsOwnDataDirectoryName(name))
+        {
+            return null;
+        }
+
         // The agent finds its home directory through the environment, so do the same.
         string? home = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
         if (string.IsNullOrEmpty(home))
@@ -200,6 +212,27 @@ public sealed class AgentProcess : IDisposable
         {
             return null;
         }
+    }
+
+    /// <summary>Tells whether a name is a plain folder name that Antigravity doesn't use for its own data.</summary>
+    /// <param name="name">The directory name to check.</param>
+    /// <returns><see langword="true"/> if the server can manage a directory with that name.</returns>
+    public static bool IsOwnDataDirectoryName(string name)
+    {
+        if (name.Length is 0 or > 64 || name[0] == '.' || name[^1] is '.' or ' ')
+        {
+            return false;
+        }
+
+        foreach (char c in name)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))
+            {
+                return false;
+            }
+        }
+
+        return !ReservedDataDirectoryNames.Contains(name);
     }
 
     /// <summary>Starts the agent process with redirected standard streams.</summary>

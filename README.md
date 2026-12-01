@@ -159,7 +159,7 @@ Antigravity has no tool to list or search files, and uses the shell for both. Be
 
 Gemini Sidekick applies the level in three ways:
 
-1. **It makes Antigravity ask.** On its own, Antigravity edits files in the working directory without asking. The server therefore starts the agent with a data directory of its own, `~/.gemini/gemini-sidekick`, whose `settings.json` sets `toolPermission` to `strict`. With that setting, Antigravity asks for permission before every edit and command, and the server answers each request according to the level. Your sign-in, skills, and rules are shared with your other Antigravity sessions. Your interactive Antigravity settings aren't affected.
+1. **It makes Antigravity ask.** On its own, Antigravity edits files in the working directory without asking. The server therefore starts the agent with a data directory of its own, `~/.gemini/gemini-sidekick`, whose `settings.json` sets `toolPermission` to `strict`. With that setting, Antigravity asks for permission before every edit and command, and the server answers each request according to the level. Your sign-in, skills, and rules are shared with your other Antigravity sessions. Your interactive Antigravity settings aren't affected, and delegated tasks don't read them: a default model or permission rules in the `settings.json` of your Antigravity CLI don't apply to delegated tasks. Antigravity also keeps the conversations and logs of delegated tasks in that directory, which stays on disk if you remove Gemini Sidekick. Delete `~/.gemini/gemini-sidekick` to remove them.
 2. **It tells Gemini the level.** The task starts with instructions that state what the level allows, so Gemini describes a change that it can't make instead of stopping without a word.
 3. **It watches the task.** If the agent changes a file or runs a command that the level doesn't allow, and didn't ask first, the server stops the task and reports the operations in the result, marked as a warning.
 
@@ -175,7 +175,7 @@ The server reads its configuration from environment variables. In Claude Desktop
 |---|---|---|
 | `GEMINI_SIDEKICK_AGY_PATH` | `agy` | Agent executable, as a name on `PATH` or a full path |
 | `GEMINI_SIDEKICK_AGY_ARGS` | `acp` | Arguments that start the agent in ACP mode |
-| `GEMINI_SIDEKICK_AGY_DATA_DIR` | `gemini-sidekick` | Agent data directory under `~/.gemini` where the server writes the settings that make Antigravity ask for permission. `none` leaves Antigravity's own settings in use, which disables that safeguard. Custom `GEMINI_SIDEKICK_AGY_ARGS` also disable it unless you set this variable. |
+| `GEMINI_SIDEKICK_AGY_DATA_DIR` | `gemini-sidekick` | Agent data directory under `~/.gemini` where the server writes the settings that make Antigravity ask for permission. Must be a plain folder name that Antigravity doesn't use itself; if the server can't prepare the directory, it starts no task. `none` leaves Antigravity's own settings in use, which disables that safeguard. Custom `GEMINI_SIDEKICK_AGY_ARGS` also disable it unless you set this variable. |
 | `GEMINI_SIDEKICK_AUTH_METHOD` | `oauth-personal` | ACP sign-in method to request when the agent requires a sign-in |
 | `GEMINI_SIDEKICK_DEFAULT_PERMISSION` | `read-only` | Permission level for tasks that don't specify one |
 | `GEMINI_SIDEKICK_DEFAULT_MODEL` | Agent's current model | Model for tasks that don't specify one |
