@@ -46,6 +46,13 @@ Claude Desktop for Linux is a beta for Ubuntu and Debian.
 
 To verify a download, compare its SHA-256 hash with the one in `SHA256SUMS.txt`, on the [releases page](https://github.com/OrihuelaConde/gemini-sidekick/releases/latest).
 
+The executables aren't code-signed, so your system may warn you the first time that you run a downloaded file:
+
+- **Windows:** If Microsoft Defender SmartScreen shows "Windows protected your PC", click **More info**, and then click **Run anyway**.
+- **macOS:** If macOS says that it can't verify the developer of a downloaded executable, remove the quarantine attribute with `xattr -d com.apple.quarantine PATH_TO_EXECUTABLE`.
+
+The Claude Code plugin doesn't trigger these warnings, because Claude Code installs it with Git.
+
 [win-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.mcpb
 [win-x64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.zip
 [win-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-arm64.mcpb
