@@ -70,7 +70,8 @@ public sealed class McpServer
                     ["serverInfo"] = new JsonObject { ["name"] = "gemini-sidekick", ["title"] = "Gemini Sidekick", ["version"] = Program.Version },
                     ["instructions"] =
                         "Gemini Sidekick delegates tasks to Google Gemini models through the Antigravity agent. " +
-                        "Call gemini_delegate with a self-contained task. Gemini doesn't see this conversation. " +
+                        "Call gemini_delegate with a self-contained task and let the agent do the work with its own tools. " +
+                        "Gemini doesn't see this conversation. Delegate whole units of work, not a stream of small prompts. " +
                         "Start with the read-only permission level and widen it only when the task needs to change files or run commands. " +
                         "Review Gemini's output before relying on it.",
                 };

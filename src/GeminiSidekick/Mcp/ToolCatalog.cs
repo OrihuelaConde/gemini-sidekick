@@ -22,11 +22,14 @@ public static class ToolCatalog
             Tool(
                 Delegate,
                 "Delegate a task to Gemini",
-                "Delegates a self-contained task to a Google Gemini model that runs as an autonomous coding agent " +
-                "(Google Antigravity) on this computer. Gemini has its own tools to read, search, and edit files, run " +
-                "commands, and browse the web inside the working directory. Use it for a second opinion, a code review, " +
-                "research, or to hand off an implementation task. Gemini doesn't see this conversation, so the task " +
-                "text must contain every detail, path, and constraint it needs, and say what to report back. " +
+                "Delegates a self-contained task to Google Antigravity, an autonomous coding agent that runs a Gemini " +
+                "model on this computer. The agent plans and carries out the task on its own, with its own tools to " +
+                "read, search, and edit files, run commands, and browse the web inside the working directory. Use it " +
+                "to hand off a unit of work: an investigation, a code review, a second opinion on a design, or an " +
+                "implementation task. Describe the outcome you want and let the agent decide the steps. It isn't a " +
+                "text-completion endpoint, so don't call it in a loop to generate snippets or to answer questions " +
+                "that need no work in the project. The agent doesn't see this conversation, so the task text must " +
+                "contain every detail, path, and constraint it needs, and say what to report back. " +
                 "By default the call waits for the result. If the wait times out, the task keeps running and the " +
                 "result is available through gemini_task_status. The first call can take up to a minute while the " +
                 "agent starts.",
@@ -36,7 +39,7 @@ public static class ToolCatalog
                   "properties": {
                     "task": {
                       "type": "string",
-                      "description": "The complete instructions for Gemini. Write them for a capable engineer who has no other context."
+                      "description": "The complete brief for the agent: the goal, the relevant paths, the constraints, and what to report back. Write it for a capable engineer who has no other context."
                     },
                     "title": {
                       "type": "string",

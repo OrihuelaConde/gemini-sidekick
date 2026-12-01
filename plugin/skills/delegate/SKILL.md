@@ -10,11 +10,17 @@ Delegate the following to Gemini with the `gemini_delegate` tool of the Gemini S
 
 If no task is given above, infer it from the conversation, and ask the user only if the intent is unclear.
 
+## Decide whether to delegate
+
+Delegation hands a unit of work to an autonomous agent that plans and acts with its own tools. Good candidates are investigations, reviews, second opinions on a design, and implementation tasks with a clear outcome.
+
+Don't use the tool as a text generator. If the request needs no work in the project, or you would call the tool repeatedly to produce small pieces of text, answer it yourself instead.
+
 ## Write the task
 
 Gemini doesn't see this conversation. The `task` text is everything it knows, so write it as a brief for a capable engineer with no context:
 
-- State the goal and why it matters.
+- State the goal and why it matters. Describe the outcome, and leave the steps to the agent.
 - Name the relevant files, directories, commands, and constraints with exact paths.
 - Say what is out of scope.
 - Say what to report back: findings with file and line references, a summary of changes, or test results.

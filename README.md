@@ -11,18 +11,21 @@ Claude Code or Claude Desktop
             └─ Gemini models
 ```
 
-> **Warning:** Read [Terms of service risk](#terms-of-service-risk) before you use this plugin with a personal Google subscription. Google staff have described this usage pattern as unsupported on consumer plans, and accounts have been suspended for similar patterns.
+## Terms of service
 
-## Terms of service risk
+The [Antigravity additional terms](https://antigravity.google/terms) permit this design. Clause 6 allows running the unmodified Antigravity harness through its supported interfaces, and names "calling it as a tool or subagent from another harness" as a permitted use, along with wrapping it through the Agent Client Protocol.
 
-Gemini Sidekick starts the official, unmodified `agy acp` binary and lets it handle the sign-in. That is the same mechanism that interactive ACP clients such as Zed and T3 Code use. The difference is who drives the agent: with this plugin, Claude writes the prompt and consumes the result.
+The same clause prohibits three things. Gemini Sidekick is built to stay clear of each one:
 
-- The [Antigravity additional terms](https://antigravity.google/terms) prohibit using third-party software to access the service, and name account suspension as the consequence.
-- In November 2026, accounts answering for Google on the [Google AI developer forum](https://discuss.ai.google.dev/t/a-question-regarding-the-usage-limitations-of-antigravity-acp/202556) stated that an interactive, single-user ACP client is permitted, and that an external agent harness that delegates tasks to Antigravity is not permitted on consumer plans. They named Claude Code delegating to `agy` as an unsupported case.
-- The same accounts point to a Google AI Studio API key or Gemini Enterprise as the supported way to run Gemini inside a third-party coding agent.
-- The reported suspensions cover Antigravity, Gemini CLI, and Gemini Code Assist. A second violation leads to a permanent suspension, according to [Google's announcement](https://github.com/google-gemini/gemini-cli/discussions/20632).
+| The terms prohibit | What Gemini Sidekick does |
+|---|---|
+| Using Antigravity credentials, such as OAuth tokens, in third-party software outside the official runtime | It never reads, stores, or forwards credentials. `agy` performs the sign-in and keeps the tokens. |
+| Modifying or bypassing the runtime, or using the harness as a raw model proxy for an external agent loop or inference backend | It starts the unmodified `agy acp` binary and delegates whole tasks. Antigravity runs its own agent loop with its own tools, system prompt, and sandbox. The server exposes no completion-style interface and no way to turn the agent's tools off. |
+| Sharing, pooling, or reselling individual entitlements across users | It runs on your computer with your own sign-in, for a single user. |
 
-If you use Gemini Sidekick with the `oauth-personal` sign-in, you accept the risk that Google suspends your Antigravity access. The project is intended for personal experimentation, and the authors make no claim that this usage complies with Google's terms. The full analysis is in [analisis-viabilidad.md](analisis-viabilidad.md) (in Spanish).
+Keep your own usage inside those limits. Delegate tasks for the agent to carry out, and don't script the tools into a loop that uses Gemini as a text-generation backend for another agent.
+
+According to the terms, a violation can lead to a suspension of Antigravity access, with an appeal path, and doesn't affect the rest of the Google account. This section describes the project's design and isn't legal advice. Read the terms yourself, because they change: an earlier version prohibited this usage, and [analisis-viabilidad.md](analisis-viabilidad.md) (in Spanish) records that history.
 
 ## Requirements
 
