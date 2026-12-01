@@ -388,6 +388,14 @@ public sealed class DelegationTests
     [InlineData("Select-String -Path * -Pattern \"second\"", true)]
     [InlineData("npm test", false)]
     [InlineData("ls & rm x", false)]
+    [InlineData("Select-String -Path src/*.cs -Pattern \"IsInside|PermissionPolicy\"", true)]
+    [InlineData("Select-String -Path src/*.cs -Pattern \"^using\\s.*;$\"", true)]
+    [InlineData("grep -rn 'a && b > c' src", true)]
+    [InlineData("grep -rn \"x\" src; rm x", false)]
+    [InlineData("echo \\\" ; rm x ; echo \\\"", false)]
+    [InlineData("grep \"unclosed src", false)]
+    [InlineData("grep \"a\" | \"rm\" x", false)]
+    [InlineData("ls |", false)]
     public async Task AllowsOnlyReadOnlyCommandsBelowFullAccess(string command, bool allowed)
     {
         await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
@@ -412,5 +420,23 @@ public sealed class DelegationTests
         {
             Assert.Contains("read a file outside the working directory", text);
         }
+    }
+
+    [Fact]
+    public async Task FailsATaskWhoseAnswerIsAServiceError()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "OUTAGE", ["cwd"] = WorkingDirectory });
+        Assert.Contains("FAILED", text);
+        Assert.Contains("Antigravity's service returned an error instead of an answer: NOT_FOUND (code 404)", text);
+    }
+
+    [Fact]
+    public async Task ExplainsACommandDeniedForAPathOutsideTheWorkingDirectory()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "CMD[cat ../outside-of-it/secret.txt]", ["cwd"] = WorkingDirectory });
+        Assert.Contains("The command was rejected.", text);
+        Assert.Contains("read a file outside the working directory", text);
     }
 }

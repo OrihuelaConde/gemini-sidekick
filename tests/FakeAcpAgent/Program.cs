@@ -10,6 +10,7 @@
 //   RUN    asks permission for a shell command without declaring a tool kind.
 //   CMD[x] asks permission to run the shell command x, with the command line in rawInput as Antigravity sends it.
 //   READ[x] asks permission to read the file x, with the path in locations as Antigravity sends it.
+//   OUTAGE answers with a service error, as Antigravity does when its backend fails.
 //   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
 //   RULES  reports the system instructions that the session received.
 //   MODE   reports the session mode and the thinking level.
@@ -270,6 +271,12 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             string path = text[(readStart + 5)..text.LastIndexOf(']')];
             bool allowed = await AskAsync(sessionId, "call-read", $"File {path}", "read", path);
             Chunk(sessionId, allowed ? "\nThe file was read." : "\nThe read was rejected.");
+        }
+
+        if (text.Contains("OUTAGE"))
+        {
+            // Antigravity reports a failure of its service as a message, and ends the turn normally.
+            Chunk(sessionId, "\n\u26a0 NOT_FOUND (code 404): Requested entity was not found.");
         }
 
         if (text.Contains("RULES"))

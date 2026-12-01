@@ -256,6 +256,13 @@ public sealed class TaskManager
                 task.AddNote($"Token usage: {input:0} input, {output:0} output.");
             }
 
+            // Antigravity reports a failure of its service as the text of the answer, and ends the turn normally.
+            if (state == TaskState.Completed && task.ServiceError() is { } serviceError)
+            {
+                state = TaskState.Failed;
+                error = $"Antigravity's service returned an error instead of an answer: {serviceError} Try again, or pick another model.";
+            }
+
             task.Finish(state, stopReason, error);
         }
         catch (JsonRpcException ex)
@@ -303,14 +310,20 @@ public sealed class TaskManager
         bool allow = PermissionPolicy.Allows(task.Permission, kind)
             || (kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine, task.WorkingDirectory));
 
+        const string OutsideNote = "Gemini asked to read a file outside the working directory, which only the full-access level allows. "
+            + "To let it read there, use that folder as cwd or delegate with full-access.";
+        if (!allow && kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine))
+        {
+            task.AddNote(OutsideNote);
+        }
+
         // What the agent reads goes to its provider, so only full-access reads outside the working directory.
         // The agent's own data directory, where it keeps its plans and the user's skills, stays readable.
         if (allow && task.Permission != PermissionLevel.FullAccess && kind is "read" or "search"
             && RequestedPaths(toolCall).Concat(known?.Paths ?? []).Any(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path)))
         {
             allow = false;
-            task.AddNote("Gemini asked to read a file outside the working directory, which only the full-access level allows. "
-                + "To let it read there, use that folder as cwd or delegate with full-access.");
+            task.AddNote(OutsideNote);
         }
 
 

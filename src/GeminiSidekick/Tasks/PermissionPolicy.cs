@@ -8,6 +8,9 @@ public static partial class PermissionPolicy
     [System.Text.RegularExpressions.GeneratedRegex("%[A-Za-z_][A-Za-z0-9_()]*%")]
     private static partial System.Text.RegularExpressions.Regex EnvironmentReference();
 
+    [System.Text.RegularExpressions.GeneratedRegex(@"\$[A-Za-z_{]")]
+    private static partial System.Text.RegularExpressions.Regex VariableReference();
+
     private static readonly string[] ExecuteTools = ["run_command", "execute", "shell", "terminal", "bash", "powershell"];
     private static readonly string[] EditTools = ["edit_file", "replace_file_content", "multi_replace_file_content", "create_file", "write_to_file", "write_file", "delete_file", "move_file", "rename_file"];
     private static readonly string[] ReadTools = ["view_file", "read_file", "list_dir", "grep_search", "find_by_name", "read_many_files", "glob"];
@@ -98,32 +101,110 @@ public static partial class PermissionPolicy
     /// </returns>
     public static bool IsReadOnlyCommand(string? commandLine, string? workingDirectory)
     {
-
-        if (string.IsNullOrWhiteSpace(commandLine) || commandLine.IndexOfAny(['>', '<', '`', '{', '}', '\n', '\r']) >= 0 || commandLine.Contains("$("))
+        if (string.IsNullOrWhiteSpace(commandLine) || ParseCommands(commandLine) is not { Count: > 0 } commands)
         {
             return false;
         }
 
-        // Only "&&" may contain an ampersand. A single one starts a background job or calls a program.
-        if (commandLine.Replace("&&", "").Contains('&'))
-        {
-            return false;
-        }
-
-        string[] commands = commandLine.Split(["&&", "||", "|", ";"], StringSplitOptions.TrimEntries);
-        return commands.All(command => IsReadOnlySimpleCommand(command) && (workingDirectory is null || StaysInside(command, workingDirectory)));
+        return commands.All(tokens => IsReadOnlySimpleCommand(tokens) && (workingDirectory is null || StaysInside(tokens, workingDirectory)));
     }
 
-    private static bool IsReadOnlySimpleCommand(string command)
+    /// <summary>Splits a command line into its simple commands, and each command into its arguments without quotes.</summary>
+    /// <returns>The commands, or <see langword="null"/> if the line holds something that the check doesn't accept.</returns>
+    /// <remarks>
+    /// Separators and redirections inside quotes are text, which matters for search patterns such as
+    /// <c>"a|b"</c>. Anything that could make the shell read the line differently is rejected: substitutions,
+    /// escaped quotes, an unclosed quote, and a single ampersand.
+    /// </remarks>
+    private static List<List<string>>? ParseCommands(string commandLine)
     {
-        string[] tokens = command.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0)
+        if (commandLine.IndexOfAny(['`', '\n', '\r']) >= 0 || commandLine.Contains("$(") || commandLine.Contains("\\\"") || commandLine.Contains("\\'"))
         {
-            return false;
+            return null;
         }
 
+        List<List<string>> commands = [[]];
+        var token = new System.Text.StringBuilder();
+        bool inToken = false;
+        char quote = '\0';
+
+        void EndToken()
+        {
+            if (inToken)
+            {
+                commands[^1].Add(token.ToString());
+                token.Clear();
+                inToken = false;
+            }
+        }
+
+        for (int i = 0; i < commandLine.Length; i++)
+        {
+            char c = commandLine[i];
+            if (quote != '\0')
+            {
+                if (c == quote)
+                {
+                    quote = '\0';
+                }
+                else
+                {
+                    token.Append(c);
+                }
+
+                continue;
+            }
+
+            switch (c)
+            {
+                case '"' or '\'':
+                    quote = c;
+                    inToken = true;
+                    break;
+                case ' ' or '\t':
+                    EndToken();
+                    break;
+                case '>' or '<' or '{' or '}':
+                    return null;
+                case '&' or '|' or ';':
+                    if (c != ';' && i + 1 < commandLine.Length && commandLine[i + 1] == c)
+                    {
+                        i++;
+                    }
+                    else if (c == '&')
+                    {
+                        // A single ampersand starts a background job or calls a program.
+                        return null;
+                    }
+
+                    EndToken();
+                    if (commands[^1].Count == 0)
+                    {
+                        return null;
+                    }
+
+                    commands.Add([]);
+                    break;
+                default:
+                    token.Append(c);
+                    inToken = true;
+                    break;
+            }
+        }
+
+        if (quote != '\0')
+        {
+            return null;
+        }
+
+        EndToken();
+        return commands[^1].Count == 0 ? null : commands;
+    }
+
+    private static bool IsReadOnlySimpleCommand(List<string> tokens)
+    {
         string name = tokens[0].EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? tokens[0][..^4] : tokens[0];
-        string[] arguments = tokens[1..];
+        List<string> arguments = tokens[1..];
         if (arguments.Any(argument => UnsafeOptions.Any(option =>
                 argument.Equals(option, StringComparison.OrdinalIgnoreCase) || argument.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase))))
         {
@@ -133,7 +214,7 @@ public static partial class PermissionPolicy
         if (name.Equals("git", StringComparison.OrdinalIgnoreCase))
         {
             // The subcommand must come first, which also rejects global options such as -c and -C.
-            return arguments.Length > 0 && ReadOnlyGitCommands.Contains(arguments[0]);
+            return arguments.Count > 0 && ReadOnlyGitCommands.Contains(arguments[0]);
         }
 
         return ReadOnlyCommands.Contains(name);
@@ -223,37 +304,29 @@ public static partial class PermissionPolicy
         return segments;
     }
 
-    private static bool StaysInside(string commandLine, string workingDirectory)
+    private static bool StaysInside(List<string> tokens, string workingDirectory)
     {
-        // Home and environment references resolve to places that the text doesn't show.
         // Only the Windows console tools take "/s" switches, which look like paths elsewhere.
-        string name = commandLine.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-        bool windows = (workingDirectory.Length >= 2 && workingDirectory[1] == ':')
-            || name.ToLowerInvariant() is "findstr" or "findstr.exe" or "dir" or "tree" or "where" or "where.exe" or "sort" or "sort.exe" or "type";
-        if (commandLine.Contains('$') || ((workingDirectory.Length >= 2 && workingDirectory[1] == ':') && EnvironmentReference().IsMatch(commandLine)))
-        {
-            return false;
-        }
+        bool windowsDirectory = workingDirectory.Length >= 2 && workingDirectory[1] == ':';
+        bool windows = windowsDirectory
+            || tokens[0].ToLowerInvariant() is "findstr" or "findstr.exe" or "dir" or "tree" or "where" or "where.exe" or "sort" or "sort.exe" or "type";
 
-        foreach (string token in commandLine.Split([' ', '\t', '|', ';', '&', ',', '(', ')'], StringSplitOptions.RemoveEmptyEntries))
+        foreach (string token in tokens.Skip(1))
         {
-            string argument = token.Trim('"', '\'');
-            if (argument.StartsWith('~'))
+            // Home and environment references resolve to places that the text doesn't show.
+            if (token.StartsWith('~') || VariableReference().IsMatch(token) || (windowsDirectory && EnvironmentReference().IsMatch(token)))
             {
                 return false;
             }
 
-            // Options can carry a path as "--name=path" or "-Name:path".
-            int separator = argument.StartsWith('-') ? argument.IndexOfAny(['=', ':']) : -1;
-            string value = (separator >= 0 ? argument[(separator + 1)..] : argument).Trim('"', '\'');
-            if (value.Length == 0 || !LooksLikeOutsideCandidate(value, windows))
+            // Options can carry a path as "--name=path" or "-Name:path", and PowerShell takes lists as "a,b".
+            int separator = token.StartsWith('-') ? token.IndexOfAny(['=', ':']) : -1;
+            foreach (string value in (separator >= 0 ? token[(separator + 1)..] : token).Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
-                continue;
-            }
-
-            if (!IsInside(value, workingDirectory))
-            {
-                return false;
+                if (LooksLikeOutsideCandidate(value, windows) && !IsInside(value, workingDirectory))
+                {
+                    return false;
+                }
             }
         }
 
@@ -299,7 +372,7 @@ public static partial class PermissionPolicy
         PermissionLevel.ReadOnly =>
             "Permission level for this task: read-only. Don't create, modify, move, or delete any file. " +
             "You can read files in the working directory and fetch web pages, and you can run read-only shell commands to explore: list directories, " +
-            "print and search files (for example ls, dir, cat, type, grep, rg, findstr, find, Get-ChildItem, Get-Content, Select-String), " +
+            "print and search files (for example ls, dir, cat, type, grep, findstr, find, Get-ChildItem, Get-Content, Select-String), " +
             "and git status, diff, log, show, ls-files, and blame. Every other command is denied, and so are redirections, " +
             "script blocks, command substitutions, and any path outside the working directory. Use relative paths. If the task " +
             "calls for a change, another command, or a file outside the working directory, describe exactly what you would " +

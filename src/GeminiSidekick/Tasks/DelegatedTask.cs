@@ -39,7 +39,7 @@ public sealed class ToolCallRecord
 
 /// <summary>Tracks one prompt turn that Claude delegated to the agent, and collects what the agent reports.</summary>
 /// <remarks>All members are safe to call from multiple threads.</remarks>
-public sealed class DelegatedTask
+public sealed partial class DelegatedTask
 {
     private const int MaxResultChars = 60_000;
 
@@ -217,6 +217,21 @@ public sealed class DelegatedTask
             record.Approved = allowed;
         }
     }
+
+    /// <summary>Finds a service error that the agent sent as the last message of the turn.</summary>
+    /// <returns>The error text, such as <c>NOT_FOUND (code 404): ...</c>, or <see langword="null"/> if the last message is an answer.</returns>
+    public string? ServiceError()
+    {
+        lock (_gate)
+        {
+            string last = _messages.Count == 0 ? "" : _messages[^1].Text.ToString().Trim();
+            System.Text.RegularExpressions.Match match = ServiceErrorPattern().Match(last);
+            return match.Success ? match.Groups[1].Value.Trim() : null;
+        }
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?:^|\n)\s*⚠\s*([A-Z][A-Z_]+ \(code \d+\)[^\n]*)$")]
+    private static partial System.Text.RegularExpressions.Regex ServiceErrorPattern();
 
     /// <summary>Moves the task to a final state. Later calls have no effect.</summary>
     /// <param name="state">The final state.</param>
