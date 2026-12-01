@@ -19,6 +19,9 @@ public sealed class ToolCallRecord
 
     public string Title { get; set; } = "";
 
+    /// <summary>Gets or sets the agent's name for the tool, such as <c>write_file</c>.</summary>
+    public string Name { get; set; } = "";
+
     public string Kind { get; set; } = "other";
 
     public string Status { get; set; } = "pending";
@@ -268,6 +271,11 @@ public sealed class DelegatedTask
             text.AppendLine($"Working directory: {WorkingDirectory}");
             text.AppendLine($"Permission: {Settings.PermissionName(Permission)}{(Model is null ? "" : $" | Model: {Model}")}{(Thinking is null ? "" : $" | Thinking: {Thinking}")}");
 
+            if (State != TaskState.Running && _toolCalls.Values.Any(call => call.Name.Contains("subagent", StringComparison.OrdinalIgnoreCase)))
+            {
+                text.AppendLine($"Note: Gemini handed part of the work to a subagent, and the turn may have ended before it finished. If the output below is incomplete, call gemini_delegate with sessionId \"{SessionId}\" and ask for the result.");
+            }
+
             foreach (string note in _notes)
             {
                 text.AppendLine($"Note: {note}");
@@ -391,6 +399,11 @@ public sealed class DelegatedTask
         if (update.Str("title") is { Length: > 0 } title)
         {
             record.Title = title;
+        }
+
+        if (update.Str("name") is { Length: > 0 } name)
+        {
+            record.Name = name;
         }
 
         string kind = PermissionPolicy.Classify(update, null);

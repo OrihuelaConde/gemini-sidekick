@@ -205,7 +205,8 @@ public sealed class DelegationTests
         Assert.Contains("System instructions: Permission level for this task: read-only.", readOnly);
 
         (string fullAccess, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "RULES", ["cwd"] = WorkingDirectory, ["permission"] = "full-access" });
-        Assert.Contains("System instructions: none", fullAccess);
+        Assert.DoesNotContain("System instructions: Permission level", fullAccess);
+        Assert.Contains("System instructions: Complete the task yourself in this turn", fullAccess);
     }
 
     [Theory]
@@ -251,5 +252,33 @@ public sealed class DelegationTests
         {
             Directory.Delete(home, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("git status", true)]
+    [InlineData("git diff main...HEAD -- src", true)]
+    [InlineData("ls -la src && cat README.md", true)]
+    [InlineData("Get-ChildItem -Recurse | Select-String second", true)]
+    [InlineData("rg -n \"TODO\" src | head -20", true)]
+    [InlineData("find . -name *.cs", true)]
+    [InlineData("echo hello", true)]
+    [InlineData("echo hello > probe.txt", false)]
+    [InlineData("git commit -m x", false)]
+    [InlineData("git -c core.pager=evil status", false)]
+    [InlineData("git diff --output=patch.txt", false)]
+    [InlineData("find . -name *.tmp -delete", false)]
+    [InlineData("rg --pre ./evil pattern", false)]
+    [InlineData("ls; rm -rf src", false)]
+    [InlineData("cat README.md | sh", false)]
+    [InlineData("ls $(rm x)", false)]
+    [InlineData("Get-ChildItem | ForEach-Object { Remove-Item $_ }", false)]
+    [InlineData("./ls", false)]
+    [InlineData("npm test", false)]
+    [InlineData("ls & rm x", false)]
+    public async Task AllowsOnlyReadOnlyCommandsBelowFullAccess(string command, bool allowed)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"CMD[{command}]", ["cwd"] = WorkingDirectory });
+        Assert.Contains(allowed ? "The command ran." : "The command was rejected.", text);
     }
 }

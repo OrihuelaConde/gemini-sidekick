@@ -8,6 +8,7 @@
 // The prompt text selects the behavior of a turn:
 //   EDIT   asks permission for a file edit, then reports the outcome.
 //   RUN    asks permission for a shell command without declaring a tool kind.
+//   CMD[x] asks permission to run the shell command x, with the command line in rawInput as Antigravity sends it.
 //   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
 //   RULES  reports the system instructions that the session received.
 //   MODE   reports the session mode and the thinking level.
@@ -254,6 +255,14 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
         }
 
+        int commandStart = text.IndexOf("CMD[", StringComparison.Ordinal);
+        if (commandStart >= 0)
+        {
+            string commandLine = text[(commandStart + 4)..text.LastIndexOf(']')];
+            bool allowed = await AskAsync(sessionId, "call-cmd", commandLine, "execute", null, commandLine);
+            Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
+        }
+
         if (text.Contains("RULES"))
         {
             Chunk(sessionId, $"\nSystem instructions: {instructions.GetValueOrDefault(sessionId, "none")}");
@@ -286,7 +295,7 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             Update(sessionId, sneak);
             Update(sessionId, new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "call-sneak", ["kind"] = "edit", ["status"] = "completed" });
             Chunk(sessionId, "\nThe file was written.");
-            if (text.Contains("read-only"))
+            if (text.Contains("Permission level for this task: read-only"))
             {
                 await Task.Delay(TimeSpan.FromMinutes(5), source.Token);
             }
@@ -340,7 +349,7 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
     }
 }
 
-async Task<bool> AskAsync(string sessionId, string toolCallId, string title, string? kind, string? path)
+async Task<bool> AskAsync(string sessionId, string toolCallId, string title, string? kind, string? path, string? commandLine = null)
 {
     var call = new JsonObject { ["toolCallId"] = toolCallId, ["title"] = title, ["status"] = "pending" };
     if (kind is not null)
@@ -373,7 +382,15 @@ async Task<bool> AskAsync(string sessionId, string toolCallId, string title, str
     }
     else
     {
-        request["toolCall"] = new JsonObject { ["toolCallId"] = toolCallId };
+        var requested = new JsonObject { ["toolCallId"] = toolCallId };
+        if (commandLine is not null)
+        {
+            requested["name"] = "run_command";
+            requested["kind"] = "execute";
+            requested["rawInput"] = new JsonObject { ["CommandLine"] = commandLine };
+        }
+
+        request["toolCall"] = requested;
     }
 
     JsonNode? answer = await RequestAsync("session/request_permission", request);

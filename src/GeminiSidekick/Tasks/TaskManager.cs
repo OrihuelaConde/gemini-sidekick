@@ -114,6 +114,16 @@ public sealed class TaskManager
                 else
                 {
                     session.Thinking = selected;
+
+                    // Antigravity's model identifiers end with a thinking level. Keep the label consistent.
+                    foreach (string level in AcpClient.DescribeThinkingLevels(session.Info))
+                    {
+                        if (session.Model is { } current && current.EndsWith("-" + level, StringComparison.OrdinalIgnoreCase))
+                        {
+                            session.Model = current[..^level.Length] + selected;
+                            break;
+                        }
+                    }
                 }
             }
             catch (JsonRpcException ex)
@@ -126,10 +136,7 @@ public sealed class TaskManager
 
         // State the level in every prompt as well: a follow-up can change the level of a session, and
         // agents other than Antigravity don't take system instructions.
-        if (PermissionPolicy.Instructions(session.Permission.Value) is { } instructions)
-        {
-            text = $"{instructions}\n\n{text}";
-        }
+        text = $"{PermissionPolicy.Instructions(session.Permission.Value)}\n\n{text}";
 
         var task = new DelegatedTask
         {
@@ -285,7 +292,11 @@ public sealed class TaskManager
             kind = known.Kind;
         }
 
-        bool allow = PermissionPolicy.Allows(task.Permission, kind);
+        // The agent explores with the shell, so a command that only reads is allowed at every level.
+        string? commandLine = toolCall.Obj("rawInput").Str("CommandLine") ?? toolCall.Obj("args").Str("CommandLine")
+            ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command");
+        bool allow = PermissionPolicy.Allows(task.Permission, kind)
+            || (kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine));
         task.RecordPermission(toolCallId, title, kind, allow);
         Log.Info($"{task.Id}: {(allow ? "allowed" : "denied")} [{kind}] {title}");
         return PermissionPolicy.SelectOption(options, allow);

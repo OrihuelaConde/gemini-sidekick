@@ -52,7 +52,7 @@ public static class ToolCatalog
                     "permission": {
                       "type": "string",
                       "enum": ["read-only", "accept-edits", "full-access"],
-                      "description": "What Gemini may do. read-only: read, search, and fetch web pages. accept-edits: also create, edit, and delete files. full-access: also run shell commands. Defaults to {{defaultPermission}}. Pick the narrowest level that fits the task. The server denies what the level doesn't allow, and it stops the task and reports it if the agent changes something anyway."
+                      "description": "What Gemini may do. read-only: read and search files, fetch web pages, and run commands that only read, such as ls, grep, and git diff. accept-edits: also create, edit, and delete files. full-access: also run any shell command. Defaults to {{defaultPermission}}. Pick the narrowest level that fits the task. The server denies what the level doesn't allow, and it stops the task and reports it if the agent changes something anyway."
                     },
                     "model": {
                       "type": "string",

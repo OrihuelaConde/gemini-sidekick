@@ -28,9 +28,9 @@ Pass the narrowest `permission` that fits the task:
 
 | Level | Gemini can | Use for |
 |---|---|---|
-| `read-only` | Read and search files, fetch web pages | Reviews, research, questions, plans |
-| `accept-edits` | Also create, edit, and delete files | Implementation without running commands |
-| `full-access` | Also run shell commands | Tasks that must build, test, or run tools |
+| `read-only` | Read and search files, fetch web pages, and run commands that only read, such as `ls`, `grep`, and `git diff` | Reviews, research, questions, plans |
+| `accept-edits` | Also create, edit, and delete files | Implementation without running builds or tests |
+| `full-access` | Also run any shell command | Tasks that must build, test, or run tools |
 
 Before you use `accept-edits` or `full-access`, confirm that the user asked for Gemini to change files or run commands.
 

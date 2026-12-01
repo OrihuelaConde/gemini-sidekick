@@ -151,9 +151,11 @@ Every task has a permission level, which decides what Gemini may do on your comp
 
 | Level | Reads, searches, web fetches | File edits | Shell commands |
 |---|---|---|---|
-| `read-only` (default) | Allowed | Denied | Denied |
-| `accept-edits` | Allowed | Allowed | Denied |
+| `read-only` (default) | Allowed | Denied | Read-only commands |
+| `accept-edits` | Allowed | Allowed | Read-only commands |
 | `full-access` | Allowed | Allowed | Allowed |
+
+Antigravity has no tool to list or search files, and uses the shell for both. Below `full-access`, the server therefore allows a fixed list of commands that only read: commands that list directories and print or search files, such as `ls`, `dir`, `cat`, `grep`, `rg`, `find`, `Get-ChildItem`, `Get-Content`, and `Select-String`, and `git status`, `diff`, `log`, `show`, `ls-files`, and `blame`. It denies every other command, and any command line with a redirection, a command substitution, a script block, or an option that writes a file or starts another program.
 
 Gemini Sidekick applies the level in three ways:
 
