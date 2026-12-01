@@ -165,7 +165,14 @@ public sealed class AgentProcess : IDisposable
     /// </remarks>
     public static string? PrepareDataDirectory(string name)
     {
-        string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", name);
+        // The agent finds its home directory through the environment, so do the same.
+        string? home = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
+        if (string.IsNullOrEmpty(home))
+        {
+            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        string directory = Path.Combine(home, ".gemini", name);
         string path = Path.Combine(directory, "settings.json");
         try
         {
