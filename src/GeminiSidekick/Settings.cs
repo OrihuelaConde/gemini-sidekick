@@ -22,6 +22,17 @@ public sealed class Settings
     /// <summary>Gets the arguments that put the executable in ACP mode.</summary>
     public IReadOnlyList<string> AgentArguments { get; private init; } = ["acp"];
 
+    /// <summary>
+    /// Gets the name of the agent's data directory under <c>~/.gemini</c> that the server manages, or
+    /// <see langword="null"/> to leave the agent's own directory in use.
+    /// </summary>
+    /// <remarks>
+    /// The server writes a settings file there that makes Antigravity ask before every edit and command.
+    /// Without it, Antigravity edits files in the working directory without asking, and no permission
+    /// level can stop it.
+    /// </remarks>
+    public string? AgentDataDirectory { get; private init; } = "gemini-sidekick";
+
     /// <summary>Gets the identifier of the ACP authentication method to use when the agent requires sign-in.</summary>
     public string AuthMethod { get; private init; } = "oauth-personal";
 
@@ -46,8 +57,16 @@ public sealed class Settings
     {
         var defaults = new Settings();
         string? arguments = Read("GEMINI_SIDEKICK_AGY_ARGS");
+        string? dataDirectory = Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_AGY_DATA_DIR")?.Trim();
         return new Settings
         {
+            // Custom arguments mean a custom agent setup, so the managed directory is opt-in there.
+            AgentDataDirectory = dataDirectory switch
+            {
+                null => arguments is null ? defaults.AgentDataDirectory : null,
+                "" or "none" or "off" => null,
+                _ => dataDirectory,
+            },
             AgentCommand = Read("GEMINI_SIDEKICK_AGY_PATH") ?? defaults.AgentCommand,
             AgentArguments = arguments is null ? defaults.AgentArguments : SplitArguments(arguments),
             AuthMethod = Read("GEMINI_SIDEKICK_AUTH_METHOD") ?? defaults.AuthMethod,

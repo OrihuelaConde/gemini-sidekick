@@ -25,6 +25,12 @@ public sealed class ToolCallRecord
 
     public bool Denied { get; set; }
 
+    /// <summary>Gets or sets a value indicating whether the server approved the call in a permission request.</summary>
+    public bool Approved { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the call ran although the permission level doesn't allow it.</summary>
+    public bool Violation { get; set; }
+
     public List<string> Paths { get; } = [];
 }
 
@@ -55,6 +61,27 @@ public sealed class DelegatedTask
     public required PermissionLevel Permission { get; init; }
 
     public string? Model { get; init; }
+
+    /// <summary>Gets the thinking level selected for the task, if any.</summary>
+    public string? Thinking { get; init; }
+
+    /// <summary>
+    /// Gets or sets the action to run, once, when the agent changes something that the permission level
+    /// doesn't allow. The agent runs some tools without asking, so the server can only react.
+    /// </summary>
+    public Action<DelegatedTask>? ViolationHandler { get; set; }
+
+    /// <summary>Gets a value indicating whether the agent changed something that the permission level doesn't allow.</summary>
+    public bool HasViolation
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _toolCalls.Values.Any(call => call.Violation);
+            }
+        }
+    }
 
     public DateTime Started { get; } = DateTime.UtcNow;
 
@@ -96,7 +123,22 @@ public sealed class DelegatedTask
     /// <param name="update">The <c>update</c> member of the notification.</param>
     public void Apply(JsonObject update)
     {
+        bool violated;
         lock (_gate)
+        {
+            bool before = _toolCalls.Values.Any(call => call.Violation);
+            ApplyLocked(update);
+            violated = !before && _toolCalls.Values.Any(call => call.Violation);
+        }
+
+        if (violated)
+        {
+            ViolationHandler?.Invoke(this);
+        }
+    }
+
+    private void ApplyLocked(JsonObject update)
+    {
         {
             switch (update.Str("sessionUpdate"))
             {
@@ -166,6 +208,7 @@ public sealed class DelegatedTask
             }
 
             record.Denied = !allowed;
+            record.Approved = allowed;
         }
     }
 
@@ -180,6 +223,12 @@ public sealed class DelegatedTask
             if (State != TaskState.Running)
             {
                 return;
+            }
+
+            if (state != TaskState.Failed && _toolCalls.Values.Any(call => call.Violation))
+            {
+                state = TaskState.Failed;
+                error ??= $"The task was stopped because Gemini went beyond the '{Settings.PermissionName(Permission)}' permission level.";
             }
 
             State = state;
@@ -217,7 +266,7 @@ public sealed class DelegatedTask
             text.AppendLine($"Title: {Title}");
             text.AppendLine($"Session: {SessionId}");
             text.AppendLine($"Working directory: {WorkingDirectory}");
-            text.AppendLine($"Permission: {Settings.PermissionName(Permission)}{(Model is null ? "" : $" | Model: {Model}")}");
+            text.AppendLine($"Permission: {Settings.PermissionName(Permission)}{(Model is null ? "" : $" | Model: {Model}")}{(Thinking is null ? "" : $" | Thinking: {Thinking}")}");
 
             foreach (string note in _notes)
             {
@@ -249,7 +298,12 @@ public sealed class DelegatedTask
             text.AppendLine();
             if (answer.Length == 0)
             {
-                text.AppendLine(State == TaskState.Running ? "Gemini hasn't written any output yet." : "Gemini finished without writing any output.");
+                bool denied = _toolCalls.Values.Any(call => call.Denied);
+                text.AppendLine(State == TaskState.Running
+                    ? "Gemini hasn't written any output yet."
+                    : denied
+                        ? "Gemini stopped after the denied operation and wrote no output, so the task is incomplete."
+                        : "Gemini finished without writing any output.");
             }
             else
             {
@@ -352,10 +406,26 @@ public sealed class DelegatedTask
 
         foreach (JsonNode? location in update.Arr("locations") ?? [])
         {
-            if (location.Str("path") is { } path && !record.Paths.Contains(path))
+            if (location.Str("path") is { } path)
             {
-                record.Paths.Add(path);
+                // The agent can report one file in two spellings, such as C:\dir\file and /C:/dir/file.
+                path = NormalizePath(path);
+                if (!record.Paths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                {
+                    record.Paths.Add(path);
+                }
             }
+        }
+
+        // The agent runs some tools without a permission request, for example edits inside the working
+        // directory. A change that the level doesn't allow and that the server never approved is a violation.
+        if (record.Status == "completed"
+            && !record.Approved
+            && PermissionPolicy.IsMutation(record.Kind)
+            && !PermissionPolicy.Allows(Permission, record.Kind)
+            && !(record.Paths.Count > 0 && record.Paths.All(IsAgentPrivatePath)))
+        {
+            record.Violation = true;
         }
 
         if (record.Status is "pending" or "in_progress" && record.Title.Length > 0)
@@ -363,6 +433,20 @@ public sealed class DelegatedTask
             _activity = record.Title;
         }
     }
+
+    private static string NormalizePath(string path)
+    {
+        string normalized = path.Replace('\\', '/');
+        if (normalized.Length >= 3 && normalized[0] == '/' && char.IsAsciiLetter(normalized[1]) && normalized[2] == ':')
+        {
+            normalized = normalized[1..];
+        }
+
+        return normalized;
+    }
+
+    /// <summary>Determines whether a path is in the agent's own data directory, where it keeps plans and notes.</summary>
+    private static bool IsAgentPrivatePath(string path) => path.Contains("/.gemini/", StringComparison.OrdinalIgnoreCase);
 
     private void RenderToolCalls(StringBuilder text)
     {
@@ -375,7 +459,19 @@ public sealed class DelegatedTask
         string summary = string.Join(", ", calls.GroupBy(c => c.Kind).Select(g => $"{g.Count()} {g.Key}"));
         text.AppendLine().AppendLine($"Tool calls: {calls.Count} ({summary})");
 
-        List<string> edited = [.. calls.Where(c => !c.Denied && c.Status == "completed" && c.Kind is "edit" or "delete" or "move").SelectMany(c => c.Paths).Distinct()];
+        List<ToolCallRecord> violations = [.. calls.Where(c => c.Violation)];
+        if (violations.Count > 0)
+        {
+            text.AppendLine($"WARNING: Gemini went beyond the '{Settings.PermissionName(Permission)}' permission level. The agent ran these operations without asking, so the server couldn't deny them, and it stopped the task:");
+            foreach (ToolCallRecord call in violations.Take(20))
+            {
+                text.AppendLine($"- [{call.Kind}] {call.Title}{(call.Paths.Count == 0 ? "" : $" ({string.Join(", ", call.Paths)})")}");
+            }
+
+            text.AppendLine("Tell the user, and review or revert these changes before you continue.");
+        }
+
+        List<string> edited = [.. calls.Where(c => !c.Denied && c.Status == "completed" && c.Kind is "edit" or "delete" or "move").SelectMany(c => c.Paths).Where(path => !IsAgentPrivatePath(path)).Distinct(StringComparer.OrdinalIgnoreCase)];
         if (edited.Count > 0)
         {
             text.AppendLine("Files changed:");

@@ -26,7 +26,8 @@ public sealed class DelegationTests
 
         Assert.False(isError, text);
         Assert.Contains("COMPLETED", text);
-        Assert.Contains("Echo: Working directory for this task:", text);
+        Assert.Contains("Echo: Permission level for this task: read-only.", text);
+        Assert.Contains("Working directory for this task:", text);
         Assert.Contains("Say hello", text);
         if (agentArguments.StartsWith("--protocol 1"))
         {
@@ -94,7 +95,7 @@ public sealed class DelegationTests
         await mcp.CallAsync("gemini_task_cancel", new JsonObject { ["taskId"] = "task-1" });
         (string followUp, bool followUpError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "second turn", ["sessionId"] = "sess-1" });
         Assert.False(followUpError, followUp);
-        Assert.Contains("Echo: second turn", followUp);
+        Assert.Contains("second turn", followUp);
     }
 
     [Theory]
@@ -163,5 +164,92 @@ public sealed class DelegationTests
         (string badDirectory, bool directoryError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "x", ["cwd"] = Path.Combine(WorkingDirectory, "does-not-exist-42") });
         Assert.True(directoryError);
         Assert.Contains("doesn't exist", badDirectory);
+    }
+
+    [Fact]
+    public async Task StopsATaskThatEditsBeyondReadOnly()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "SNEAK", ["cwd"] = WorkingDirectory });
+
+        Assert.Contains("Task task-1: FAILED", text);
+        Assert.Contains("WARNING: Gemini went beyond the 'read-only' permission level", text);
+        Assert.Contains("- [edit] File probe.txt (C:/work/probe.txt)", text);
+        Assert.DoesNotContain("To send a follow-up", text);
+    }
+
+    [Fact]
+    public async Task AcceptsUnpromptedEditsAtAcceptEdits()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject
+        {
+            ["task"] = "SNEAK",
+            ["cwd"] = WorkingDirectory,
+            ["permission"] = "accept-edits",
+        });
+
+        Assert.False(isError, text);
+        Assert.Contains("Task task-1: COMPLETED", text);
+        Assert.DoesNotContain("WARNING", text);
+
+        // The agent reports the file in two spellings. The report lists it once.
+        Assert.Equal(1, text.Split("C:/work/probe.txt").Length - 1);
+    }
+
+    [Fact]
+    public async Task SendsThePermissionLevelAsSystemInstructions()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string readOnly, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "RULES", ["cwd"] = WorkingDirectory });
+        Assert.Contains("System instructions: Permission level for this task: read-only.", readOnly);
+
+        (string fullAccess, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "RULES", ["cwd"] = WorkingDirectory, ["permission"] = "full-access" });
+        Assert.Contains("System instructions: none", fullAccess);
+    }
+
+    [Theory]
+    [InlineData("--protocol 1")]
+    [InlineData("--protocol 2")]
+    public async Task SelectsTheThinkingLevel(string agentArguments)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments);
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "MODE", ["cwd"] = WorkingDirectory, ["thinking"] = "Extra" });
+        Assert.Contains("Thinking: xhigh.", text);
+        Assert.Contains("| Thinking: xhigh", text);
+
+        (string unknown, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "MODE", ["cwd"] = WorkingDirectory, ["thinking"] = "maximum" });
+        Assert.Contains("Thinking level 'maximum' isn't available", unknown);
+        Assert.Contains("Available levels: low, high, xhigh.", unknown);
+    }
+
+    [Fact]
+    public async Task ManagesAnAgentDataDirectoryThatEnforcesPermissions()
+    {
+        string home = Directory.CreateTempSubdirectory("gemini-sidekick-home").FullName;
+        try
+        {
+            string settingsPath = Path.Combine(home, ".gemini", "sidekick-test", "settings.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+            File.WriteAllText(settingsPath, """{"theme":"dark"}""");
+
+            var environment = new Dictionary<string, string>
+            {
+                ["GEMINI_SIDEKICK_AGY_DATA_DIR"] = "sidekick-test",
+                ["HOME"] = home,
+                ["USERPROFILE"] = home,
+            };
+            await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", environment);
+            (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "ARGS", ["cwd"] = WorkingDirectory });
+
+            Assert.Contains("--app-data-dir sidekick-test", text);
+            JsonNode settings = JsonNode.Parse(File.ReadAllText(settingsPath))!;
+            Assert.Equal("strict", (string?)settings["toolPermission"]);
+            Assert.Equal("dark", (string?)settings["theme"]);
+        }
+        finally
+        {
+            Directory.Delete(home, recursive: true);
+        }
     }
 }

@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace GeminiSidekick.Acp;
 
@@ -144,6 +146,50 @@ public sealed class AgentProcess : IDisposable
                 .FirstOrDefault();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Creates the agent data directory that the server manages, with a settings file that makes
+    /// Antigravity ask for permission before every edit and command.
+    /// </summary>
+    /// <param name="name">The name of the directory under <c>~/.gemini</c>.</param>
+    /// <returns>The path of the settings file, or <see langword="null"/> if it can't be written.</returns>
+    /// <remarks>
+    /// Antigravity reads <c>toolPermission</c> only from the settings file of its data directory. A
+    /// directory of the server's own keeps the setting away from the user's interactive sessions, while
+    /// the sign-in and the user's skills and rules, which live elsewhere, stay shared. The method keeps
+    /// the other keys of an existing file.
+    /// </remarks>
+    public static string? PrepareDataDirectory(string name)
+    {
+        string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", name);
+        string path = Path.Combine(directory, "settings.json");
+        try
+        {
+            JsonObject settings = [];
+            if (File.Exists(path))
+            {
+                if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject existing)
+                {
+                    return null;
+                }
+
+                settings = existing;
+                if (settings.Str("toolPermission") == "strict")
+                {
+                    return path;
+                }
+            }
+
+            settings["toolPermission"] = "strict";
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(path, settings.ToJsonString() + Environment.NewLine);
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             return null;
         }

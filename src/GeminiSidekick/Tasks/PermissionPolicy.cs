@@ -57,6 +57,31 @@ public static class PermissionPolicy
         _ => kind is "read" or "search" or "think" or "fetch",
     };
 
+    /// <summary>Determines whether a tool kind changes the user's computer.</summary>
+    /// <param name="kind">The ACP tool kind.</param>
+    /// <returns><see langword="true"/> for edits, deletions, moves, and commands.</returns>
+    public static bool IsMutation(string kind) => kind is "edit" or "delete" or "move" or "execute";
+
+    /// <summary>Writes the instructions that tell the agent what a permission level allows.</summary>
+    /// <param name="level">The permission level of the task.</param>
+    /// <returns>The instructions, or <see langword="null"/> if the level has no restriction to state.</returns>
+    /// <remarks>
+    /// The answers to permission requests enforce a level, but an agent that is denied an operation tends to
+    /// end its turn without a word. The instructions state the limits up front, so the agent reports what it
+    /// would have done instead. They are also the only limit on an agent that doesn't ask before it acts.
+    /// </remarks>
+    public static string? Instructions(PermissionLevel level) => level switch
+    {
+        PermissionLevel.ReadOnly =>
+            "Permission level for this task: read-only. Don't create, modify, move, or delete any file, and don't run shell commands. " +
+            "You can read and search files and fetch web pages. If the task calls for a change or a command, " +
+            "describe exactly what you would change or run instead of doing it.",
+        PermissionLevel.AcceptEdits =>
+            "Permission level for this task: accept-edits. You can create, edit, and delete files in the working directory. " +
+            "Don't run shell commands: they are denied. If the task calls for a command, say which command the user should run.",
+        _ => null,
+    };
+
     /// <summary>Picks the option that expresses a decision among the options that the agent offers.</summary>
     /// <param name="options">The <c>options</c> member of the permission request.</param>
     /// <param name="allow">The decision to express.</param>

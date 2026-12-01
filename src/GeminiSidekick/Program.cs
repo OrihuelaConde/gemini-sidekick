@@ -28,6 +28,7 @@ public static class Program
         Environment variables:
           GEMINI_SIDEKICK_AGY_PATH             Agent executable. Default: agy
           GEMINI_SIDEKICK_AGY_ARGS             Agent arguments. Default: acp
+          GEMINI_SIDEKICK_AGY_DATA_DIR         Agent data directory under ~/.gemini that the server manages. Default: gemini-sidekick
           GEMINI_SIDEKICK_AUTH_METHOD          ACP sign-in method. Default: oauth-personal
           GEMINI_SIDEKICK_DEFAULT_PERMISSION   read-only, accept-edits, or full-access. Default: read-only
           GEMINI_SIDEKICK_DEFAULT_MODEL        Model for tasks that don't name one.
