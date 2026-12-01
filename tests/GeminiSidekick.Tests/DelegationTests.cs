@@ -254,6 +254,57 @@ public sealed class DelegationTests
         }
     }
 
+    [Theory]
+    [InlineData("cat README.md", true)]
+    [InlineData("ls -la src && cat ./src/app.cs", true)]
+    [InlineData("cat /work/repo/src/app.cs", true)]
+    [InlineData("git log --format=%H -n 5 HEAD~3..HEAD", true)]
+    [InlineData("git diff origin/main...HEAD -- src", true)]
+    [InlineData("cat /etc/passwd", false)]
+    [InlineData("cat ../other/secret.txt", false)]
+    [InlineData("cat src/../../other/secret.txt", false)]
+    [InlineData("cd .. && ls", false)]
+    [InlineData("cat ~/.ssh/id_rsa", false)]
+    [InlineData("cat $HOME/.ssh/id_rsa", false)]
+    [InlineData("grep -r key --include=/etc/x .", false)]
+    [InlineData("cat \"/work/repository/file\"", false)]
+    public void KeepsReadOnlyCommandsInsideAPosixWorkingDirectory(string commandLine, bool expected)
+    {
+        Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, "/work/repo"));
+    }
+
+    [Theory]
+    [InlineData("Get-ChildItem -Recurse | Select-String second", true)]
+    [InlineData("Get-Content C:/Users/Ana/repo/README.md", true)]
+    [InlineData("Get-Content c:\\users\\ana\\REPO\\src\\app.cs", true)]
+    [InlineData("findstr /s /i /c:\"word\" *.cs", true)]
+    [InlineData("dir /s /b", true)]
+    [InlineData("Get-Content C:/Users/Ana/sidekick-outside-test/secret2.txt", false)]
+    [InlineData("Get-Content -Path:C:\\Users\\Ana\\secret.txt", false)]
+    [InlineData("Get-Content ..\\secret.txt", false)]
+    [InlineData("type %USERPROFILE%\\secret.txt", false)]
+    [InlineData("Get-Content $env:USERPROFILE\\secret.txt", false)]
+    [InlineData("type \\\\server\\share\\file.txt", false)]
+    [InlineData("Get-Content D:/data.txt", false)]
+    [InlineData("Get-Content /Users/Ana/secret.txt", false)]
+    public void KeepsReadOnlyCommandsInsideAWindowsWorkingDirectory(string commandLine, bool expected)
+    {
+        Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, "C:\\Users\\Ana\\repo"));
+    }
+
+    [Theory]
+    [InlineData("C:/Users/Ana/repo/src/app.cs", "C:\\Users\\Ana\\repo", true)]
+    [InlineData("/C:/Users/Ana/repo", "C:\\Users\\Ana\\repo", true)]
+    [InlineData("C:/Users/Ana/repo-other/file", "C:\\Users\\Ana\\repo", false)]
+    [InlineData("C:/Users/Ana/sidekick-outside-test/secret.txt", "C:\\Users\\Ana\\repo", false)]
+    [InlineData("src/app.cs", "/work/repo", true)]
+    [InlineData("/work/Repo/src", "/work/repo", false)]
+    [InlineData("/work/repo/../other", "/work/repo", false)]
+    public void TellsWhetherAPathIsInsideADirectory(string path, string directory, bool expected)
+    {
+        Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsInside(path, directory));
+    }
+
     [Fact]
     public async Task WarnsWhenPermissionEnforcementIsOff()
     {
@@ -342,5 +393,24 @@ public sealed class DelegationTests
         await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
         (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"CMD[{command}]", ["cwd"] = WorkingDirectory });
         Assert.Contains(allowed ? "The command ran." : "The command was rejected.", text);
+    }
+
+    [Theory]
+    [InlineData("read-only", true, true)]
+    [InlineData("read-only", false, false)]
+    [InlineData("accept-edits", false, false)]
+    [InlineData("full-access", false, true)]
+    public async Task ReadsOutsideTheWorkingDirectoryOnlyWithFullAccess(string permission, bool inside, bool allowed)
+    {
+        string path = inside
+            ? Path.Combine(WorkingDirectory, "notes.txt")
+            : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(WorkingDirectory).TrimEnd(Path.DirectorySeparatorChar))!, "outside-of-it", "secret.txt");
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"READ[{path}]", ["cwd"] = WorkingDirectory, ["permission"] = permission });
+        Assert.Contains(allowed ? "The file was read." : "The read was rejected.", text);
+        if (!allowed)
+        {
+            Assert.Contains("read a file outside the working directory", text);
+        }
     }
 }

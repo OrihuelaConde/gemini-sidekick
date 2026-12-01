@@ -9,6 +9,7 @@
 //   EDIT   asks permission for a file edit, then reports the outcome.
 //   RUN    asks permission for a shell command without declaring a tool kind.
 //   CMD[x] asks permission to run the shell command x, with the command line in rawInput as Antigravity sends it.
+//   READ[x] asks permission to read the file x, with the path in locations as Antigravity sends it.
 //   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
 //   RULES  reports the system instructions that the session received.
 //   MODE   reports the session mode and the thinking level.
@@ -261,6 +262,14 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             string commandLine = text[(commandStart + 4)..text.LastIndexOf(']')];
             bool allowed = await AskAsync(sessionId, "call-cmd", commandLine, "execute", null, commandLine);
             Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
+        }
+
+        int readStart = text.IndexOf("READ[", StringComparison.Ordinal);
+        if (readStart >= 0)
+        {
+            string path = text[(readStart + 5)..text.LastIndexOf(']')];
+            bool allowed = await AskAsync(sessionId, "call-read", $"File {path}", "read", path);
+            Chunk(sessionId, allowed ? "\nThe file was read." : "\nThe read was rejected.");
         }
 
         if (text.Contains("RULES"))

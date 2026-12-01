@@ -301,10 +301,44 @@ public sealed class TaskManager
         string? commandLine = toolCall.Obj("rawInput").Str("CommandLine") ?? toolCall.Obj("args").Str("CommandLine")
             ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command");
         bool allow = PermissionPolicy.Allows(task.Permission, kind)
-            || (kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine));
+            || (kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine, task.WorkingDirectory));
+
+        // What the agent reads goes to its provider, so only full-access reads outside the working directory.
+        // The agent's own data directory, where it keeps its plans and the user's skills, stays readable.
+        if (allow && task.Permission != PermissionLevel.FullAccess && kind is "read" or "search"
+            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).Any(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path)))
+        {
+            allow = false;
+            task.AddNote("Gemini asked to read a file outside the working directory, which only the full-access level allows. "
+                + "To let it read there, use that folder as cwd or delegate with full-access.");
+        }
+
+
         task.RecordPermission(toolCallId, title, kind, allow);
         Log.Info($"{task.Id}: {(allow ? "allowed" : "denied")} [{kind}] {title}");
         return PermissionPolicy.SelectOption(options, allow);
+    }
+
+    private static IEnumerable<string> RequestedPaths(JsonObject? toolCall)
+    {
+        foreach (JsonNode? location in toolCall.Arr("locations") ?? [])
+        {
+            if ((location as JsonObject).Str("path") is { Length: > 0 } path)
+            {
+                yield return path;
+            }
+        }
+
+        foreach (JsonObject? input in new[] { toolCall.Obj("rawInput"), toolCall.Obj("args") })
+        {
+            foreach (string key in new[] { "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "path", "file_path" })
+            {
+                if (input.Str(key) is { Length: > 0 } path)
+                {
+                    yield return path;
+                }
+            }
+        }
     }
 
     private void OnDisconnected(string reason)

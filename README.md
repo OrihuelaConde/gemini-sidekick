@@ -149,11 +149,13 @@ A wait that times out doesn't cancel the task. The task keeps running, and `gemi
 
 Every task has a permission level, which decides what Gemini may do on your computer:
 
-| Level | Reads, searches, web fetches | File edits | Shell commands |
-|---|---|---|---|
-| `read-only` (default) | Allowed | Denied | Read-only commands |
-| `accept-edits` | Allowed | Allowed | Read-only commands |
-| `full-access` | Allowed | Allowed | Allowed |
+| Level | Reads and searches | Web fetches | File edits | Shell commands |
+|---|---|---|---|---|
+| `read-only` (default) | In the working directory | Allowed | Denied | Read-only commands |
+| `accept-edits` | In the working directory | Allowed | Allowed | Read-only commands |
+| `full-access` | Anywhere | Allowed | Allowed | Allowed |
+
+What Gemini reads goes to Google. Below `full-access`, the server therefore denies a read outside the working directory of the task, and a read-only command that names a path outside it, including `..`, a home directory, or an environment variable. To let Gemini read another folder, use that folder as the working directory, or delegate with `full-access`. Two places are exceptions: Antigravity reads its own data under `~/.gemini`, which holds your skills, and it reads the system's temporary directory without asking, so the server can't deny that.
 
 Antigravity has no tool to list or search files, and uses the shell for both. Below `full-access`, the server therefore allows a fixed list of commands that only read: commands that list directories and print or search files, such as `ls`, `dir`, `cat`, `grep`, `rg`, `find`, `Get-ChildItem`, `Get-Content`, and `Select-String`, and `git status`, `diff`, `log`, `show`, `ls-files`, and `blame`. It denies every other command, and any command line with a redirection, a command substitution, a script block, or an option that writes a file or starts another program.
 
@@ -164,6 +166,8 @@ Gemini Sidekick applies the level in three ways:
 3. **It watches the task.** If the agent changes a file or runs a command that the level doesn't allow, and didn't ask first, the server stops the task and reports the operations in the result, marked as a warning.
 
 The server always answers with a one-time option, so a decision never outlives its request. The server allows an operation that it can't classify only at the `full-access` level.
+
+Gemini is told not to use subagents. Antigravity doesn't forward a subagent's permission requests to the server, so a subagent can't read, edit, or run anything in this mode, and its result arrives after the task ended.
 
 The first two measures depend on Antigravity's behavior, which Google can change. The level is a safeguard, not a sandbox. For work on files that you can't afford to lose, use version control, and review what Gemini changed.
 

@@ -30,7 +30,9 @@ Pass the narrowest `permission` that fits the task:
 |---|---|---|
 | `read-only` | Read and search files, fetch web pages, and run commands that only read, such as `ls`, `grep`, and `git diff` | Reviews, research, questions, plans |
 | `accept-edits` | Also create, edit, and delete files | Implementation without running builds or tests |
-| `full-access` | Also run any shell command | Tasks that must build, test, or run tools |
+| `full-access` | Also run any shell command, and read files outside `cwd` | Tasks that must build, test, or run tools |
+
+Below `full-access`, Gemini only reads inside `cwd`. If the task is about another folder, set `cwd` to that folder instead of raising the level.
 
 Before you use `accept-edits` or `full-access`, confirm that the user asked for Gemini to change files or run commands.
 

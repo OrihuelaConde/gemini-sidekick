@@ -118,7 +118,10 @@ public sealed class DelegatedTask
     {
         lock (_gate)
         {
-            _notes.Add(note);
+            if (!_notes.Contains(note))
+            {
+                _notes.Add(note);
+            }
         }
     }
 
@@ -459,7 +462,7 @@ public sealed class DelegatedTask
     }
 
     /// <summary>Determines whether a path is in the agent's own data directory, where it keeps plans and notes.</summary>
-    private static bool IsAgentPrivatePath(string path) => path.Contains("/.gemini/", StringComparison.OrdinalIgnoreCase);
+    public static bool IsAgentPrivatePath(string path) => path.Replace('\\', '/').Contains("/.gemini/", StringComparison.OrdinalIgnoreCase);
 
     private void RenderToolCalls(StringBuilder text)
     {

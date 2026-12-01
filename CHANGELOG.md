@@ -17,4 +17,5 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - The Gemini Sidekick icon in the README, the Claude Desktop extension, and the plugin's listing.
 - `thinking` parameter in `gemini_delegate`, which selects how much the model reasons.
 - Permission enforcement for Antigravity, which edits files in the working directory without asking. The server starts the agent with its own data directory, where `toolPermission` is `strict`, tells Gemini the permission level of each task, and stops a task that changes something beyond its level. If the server can't prepare that directory, it starts no task instead of running without the safeguard. When the safeguard is off, `gemini_status` and the result of each task say so.
+- Below `full-access`, reads and read-only commands stay in the working directory of the task.
 - Commands that only read, such as `ls`, `grep`, and `git diff`, are allowed at every permission level, because Antigravity lists and searches files through the shell.

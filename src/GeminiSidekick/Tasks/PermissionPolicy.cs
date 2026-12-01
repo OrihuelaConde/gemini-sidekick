@@ -3,8 +3,11 @@ using System.Text.Json.Nodes;
 namespace GeminiSidekick.Tasks;
 
 /// <summary>Maps a permission level to the answer for each permission request that the agent sends.</summary>
-public static class PermissionPolicy
+public static partial class PermissionPolicy
 {
+    [System.Text.RegularExpressions.GeneratedRegex("%[A-Za-z_][A-Za-z0-9_()]*%")]
+    private static partial System.Text.RegularExpressions.Regex EnvironmentReference();
+
     private static readonly string[] ExecuteTools = ["run_command", "execute", "shell", "terminal", "bash", "powershell"];
     private static readonly string[] EditTools = ["edit_file", "replace_file_content", "multi_replace_file_content", "create_file", "write_to_file", "write_file", "delete_file", "move_file", "rename_file"];
     private static readonly string[] ReadTools = ["view_file", "read_file", "list_dir", "grep_search", "find_by_name", "read_many_files", "glob"];
@@ -82,8 +85,20 @@ public static class PermissionPolicy
     /// narrow: it rejects redirections, substitutions, script blocks, and any command or option that it
     /// doesn't know, and an unexpected quote can only cause a rejection.
     /// </remarks>
-    public static bool IsReadOnlyCommand(string? commandLine)
+    public static bool IsReadOnlyCommand(string? commandLine) => IsReadOnlyCommand(commandLine, null);
+
+    /// <summary>Determines whether a shell command line only reads, and only inside a directory.</summary>
+    /// <param name="commandLine">The command line that the agent wants to run.</param>
+    /// <param name="workingDirectory">
+    /// The directory that the paths in the command line must stay in, or <see langword="null"/> to accept any path.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> if every command in the line is on the read-only list and no argument names
+    /// a path outside <paramref name="workingDirectory"/>.
+    /// </returns>
+    public static bool IsReadOnlyCommand(string? commandLine, string? workingDirectory)
     {
+
         if (string.IsNullOrWhiteSpace(commandLine) || commandLine.IndexOfAny(['>', '<', '`', '{', '}', '\n', '\r']) >= 0 || commandLine.Contains("$("))
         {
             return false;
@@ -96,7 +111,7 @@ public static class PermissionPolicy
         }
 
         string[] commands = commandLine.Split(["&&", "||", "|", ";"], StringSplitOptions.TrimEntries);
-        return commands.All(IsReadOnlySimpleCommand);
+        return commands.All(command => IsReadOnlySimpleCommand(command) && (workingDirectory is null || StaysInside(command, workingDirectory)));
     }
 
     private static bool IsReadOnlySimpleCommand(string command)
@@ -124,6 +139,148 @@ public static class PermissionPolicy
         return ReadOnlyCommands.Contains(name);
     }
 
+    /// <summary>Determines whether a path is a directory or a path below it.</summary>
+    /// <param name="path">An absolute path, or a path relative to <paramref name="directory"/>.</param>
+    /// <param name="directory">The absolute path of the directory.</param>
+    /// <returns><see langword="true"/> if <paramref name="path"/> resolves to a place inside <paramref name="directory"/>.</returns>
+    /// <remarks>
+    /// The comparison works on the text of the paths, for Windows and POSIX forms alike, and doesn't follow
+    /// symbolic links.
+    /// </remarks>
+    public static bool IsInside(string path, string directory)
+    {
+        List<string>? root = Normalize(directory, null);
+        List<string>? target = root is null ? null : Normalize(path, root);
+        if (root is null || target is null || target.Count < root.Count)
+        {
+            return false;
+        }
+
+        // A drive letter means Windows, where names don't distinguish case.
+        StringComparison comparison = root.Count > 0 && root[0].EndsWith(':') ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        for (int i = 0; i < root.Count; i++)
+        {
+            if (!string.Equals(root[i], target[i], comparison))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static List<string>? Normalize(string path, List<string>? relativeTo)
+    {
+        string text = path.Trim().Replace('\\', '/');
+        if (text.StartsWith("//", StringComparison.Ordinal))
+        {
+            // A network path is never inside a local directory.
+            return null;
+        }
+
+        // Antigravity writes Windows paths in locations as "/C:/dir".
+        if (text.Length >= 3 && text[0] == '/' && char.IsAsciiLetter(text[1]) && text[2] == ':')
+        {
+            text = text[1..];
+        }
+
+        bool drive = text.Length >= 2 && char.IsAsciiLetter(text[0]) && text[1] == ':';
+        List<string> segments;
+        if (drive || text.StartsWith('/'))
+        {
+            segments = [];
+        }
+        else if (relativeTo is not null)
+        {
+            segments = [.. relativeTo];
+        }
+        else
+        {
+            return null;
+        }
+
+        foreach (string segment in text.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment == ".")
+            {
+                continue;
+            }
+
+            if (segment == "..")
+            {
+                if (segments.Count == 0)
+                {
+                    return null;
+                }
+
+                segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+
+            segments.Add(segment);
+        }
+
+        return segments;
+    }
+
+    private static bool StaysInside(string commandLine, string workingDirectory)
+    {
+        // Home and environment references resolve to places that the text doesn't show.
+        // Only the Windows console tools take "/s" switches, which look like paths elsewhere.
+        string name = commandLine.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        bool windows = (workingDirectory.Length >= 2 && workingDirectory[1] == ':')
+            || name.ToLowerInvariant() is "findstr" or "findstr.exe" or "dir" or "tree" or "where" or "where.exe" or "sort" or "sort.exe" or "type";
+        if (commandLine.Contains('$') || ((workingDirectory.Length >= 2 && workingDirectory[1] == ':') && EnvironmentReference().IsMatch(commandLine)))
+        {
+            return false;
+        }
+
+        foreach (string token in commandLine.Split([' ', '\t', '|', ';', '&', ',', '(', ')'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string argument = token.Trim('"', '\'');
+            if (argument.StartsWith('~'))
+            {
+                return false;
+            }
+
+            // Options can carry a path as "--name=path" or "-Name:path".
+            int separator = argument.StartsWith('-') ? argument.IndexOfAny(['=', ':']) : -1;
+            string value = (separator >= 0 ? argument[(separator + 1)..] : argument).Trim('"', '\'');
+            if (value.Length == 0 || !LooksLikeOutsideCandidate(value, windows))
+            {
+                continue;
+            }
+
+            if (!IsInside(value, workingDirectory))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool LooksLikeOutsideCandidate(string value, bool windows)
+    {
+        string text = value.Replace('\\', '/');
+        if (text.Length >= 2 && char.IsAsciiLetter(text[0]) && text[1] == ':')
+        {
+            return true;
+        }
+
+        if (text.StartsWith('/'))
+        {
+            // On Windows, "/s" and "/c:text" are switches of dir and findstr.
+            bool isSwitch = windows && !text.StartsWith("//", StringComparison.Ordinal)
+                && text.Length >= 2 && (char.IsAsciiLetter(text[1]) || text[1] == '?')
+                && text.IndexOf('/', 1) < 0
+                && (text.Length <= 3 || text.IndexOf(':') is > 0 and <= 3);
+            return !isSwitch;
+        }
+
+        return text == ".." || text.StartsWith("../", StringComparison.Ordinal) || text.Contains("/../", StringComparison.Ordinal) || text.EndsWith("/..", StringComparison.Ordinal);
+    }
+
     /// <summary>Determines whether a tool kind changes the user's computer.</summary>
     /// <param name="kind">The ACP tool kind.</param>
     /// <returns><see langword="true"/> for edits, deletions, moves, and commands.</returns>
@@ -141,16 +298,18 @@ public static class PermissionPolicy
     {
         PermissionLevel.ReadOnly =>
             "Permission level for this task: read-only. Don't create, modify, move, or delete any file. " +
-            "You can read files and fetch web pages, and you can run read-only shell commands to explore: list directories, " +
+            "You can read files in the working directory and fetch web pages, and you can run read-only shell commands to explore: list directories, " +
             "print and search files (for example ls, dir, cat, type, grep, rg, findstr, find, Get-ChildItem, Get-Content, Select-String), " +
             "and git status, diff, log, show, ls-files, and blame. Every other command is denied, and so are redirections, " +
-            "script blocks, and command substitutions. If the task calls for a change or another command, describe exactly " +
-            "what you would change or run instead of doing it. " + SingleTurn,
+            "script blocks, command substitutions, and any path outside the working directory. Use relative paths. If the task " +
+            "calls for a change, another command, or a file outside the working directory, describe exactly what you would " +
+            "change, run, or read instead of doing it. " + SingleTurn,
         PermissionLevel.AcceptEdits =>
             "Permission level for this task: accept-edits. You can create, edit, and delete files in the working directory. " +
             "You can run read-only shell commands to explore: list directories, print and search files, and git status, diff, " +
-            "log, show, ls-files, and blame. Every other command is denied, and so are redirections, script blocks, and " +
-            "command substitutions. If the task calls for another command, say which command the user should run. " + SingleTurn,
+            "log, show, ls-files, and blame. Every other command is denied, and so are redirections, script blocks, " +
+            "command substitutions, and any path outside the working directory. Use relative paths. If the task calls for " +
+            "another command or for a file outside the working directory, say what the user should run or provide. " + SingleTurn,
         _ => SingleTurn,
     };
 
