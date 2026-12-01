@@ -1,0 +1,83 @@
+{
+  "manifest_version": "0.3",
+  "name": "gemini-sidekick",
+  "display_name": "Gemini Sidekick",
+  "version": "0.1.0",
+  "description": "Delegate tasks from Claude to Google Gemini models. Claude hands a unit of work to the Antigravity agent on your computer, which carries it out with your own Google sign-in and reports back.",
+  "author": {
+    "name": "José Luis Orihuela Conde",
+    "url": "https://github.com/OrihuelaConde"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OrihuelaConde/gemini-sidekick"
+  },
+  "homepage": "https://github.com/OrihuelaConde/gemini-sidekick",
+  "keywords": [
+    "gemini",
+    "antigravity",
+    "acp",
+    "delegation",
+    "subagent",
+    "code review"
+  ],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/gemini-sidekick.exe",
+    "mcp_config": {
+      "command": "${__dirname}/server/gemini-sidekick.exe",
+      "args": [],
+      "env": {
+        "GEMINI_SIDEKICK_AGY_PATH": "${user_config.agy_path}",
+        "GEMINI_SIDEKICK_DEFAULT_PERMISSION": "${user_config.default_permission}",
+        "GEMINI_SIDEKICK_DEFAULT_MODEL": "${user_config.default_model}"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "gemini_delegate",
+      "description": "Delegates a self-contained task to the Antigravity agent, which runs a Gemini model."
+    },
+    {
+      "name": "gemini_task_status",
+      "description": "Returns the state, tool activity, and output of a delegated task."
+    },
+    {
+      "name": "gemini_task_cancel",
+      "description": "Stops a running delegated task."
+    },
+    {
+      "name": "gemini_status",
+      "description": "Reports the agent installation, the models, the configuration, and the tasks."
+    }
+  ],
+  "user_config": {
+    "agy_path": {
+      "type": "file",
+      "title": "Antigravity CLI (optional)",
+      "description": "Pick the agy program only if Gemini Sidekick doesn't find it on its own.",
+      "required": false
+    },
+    "default_permission": {
+      "type": "string",
+      "title": "Default permission level",
+      "description": "What Gemini may do when Claude doesn't say: \"read-only\" (read, search, and fetch web pages), \"accept-edits\" (also change files), or \"full-access\" (also run commands).",
+      "required": false,
+      "default": "read-only"
+    },
+    "default_model": {
+      "type": "string",
+      "title": "Default model",
+      "description": "Leave it empty to use the model selected in Antigravity, or enter a model name such as \"gemini-4-neon-high\".",
+      "required": false,
+      "default": ""
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "win32"
+    ]
+  },
+  "license": "MIT"
+}

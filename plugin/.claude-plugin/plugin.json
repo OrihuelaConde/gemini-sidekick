@@ -1,13 +1,14 @@
 {
   "name": "gemini-sidekick",
+  "displayName": "Gemini Sidekick",
   "version": "0.1.0",
-  "description": "Delegate tasks from Claude to Google Gemini models through the Antigravity ACP agent.",
-  "author": { "name": "OrihuelaConde" },
-  "keywords": ["gemini", "antigravity", "acp", "delegation"],
-  "mcpServers": {
-    "gemini": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/server/gemini-sidekick.exe",
-      "args": []
-    }
-  }
+  "description": "Delegate reviews, research, and implementation tasks from Claude to Google Gemini, which runs them as an autonomous agent in the official Antigravity CLI on your computer. Works with the free Gemini Sidekick extension for the Claude desktop app, or its server in Claude Code; the skills tell Claude how to brief Gemini and walk you through the setup when it's missing",
+  "author": { "name": "José Luis Orihuela Conde", "url": "https://github.com/OrihuelaConde" },
+  "homepage": "https://github.com/OrihuelaConde/gemini-sidekick",
+  "repository": "https://github.com/OrihuelaConde/gemini-sidekick",
+  "license": "MIT",
+  "documentationUrl": "https://github.com/OrihuelaConde/gemini-sidekick#readme",
+  "supportUrl": "https://github.com/OrihuelaConde/gemini-sidekick/issues",
+  "privacyPolicyUrl": "https://github.com/OrihuelaConde/gemini-sidekick#privacy",
+  "keywords": ["gemini", "antigravity", "acp", "delegation", "subagent", "code-review", "mcp"]
 }

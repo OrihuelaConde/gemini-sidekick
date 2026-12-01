@@ -18,7 +18,9 @@ public sealed class McpHarness : IAsyncDisposable
     public static async Task<McpHarness> StartAsync(string agentArguments = "", Dictionary<string, string>? environment = null)
     {
         string directory = AppContext.BaseDirectory;
-        var info = new ProcessStartInfo("dotnet")
+        // The build workflow sets this variable to run the same tests against the Native AOT executable.
+        string? nativeServer = Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_TEST_SERVER");
+        var info = new ProcessStartInfo(string.IsNullOrEmpty(nativeServer) ? "dotnet" : nativeServer)
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
@@ -26,7 +28,11 @@ public sealed class McpHarness : IAsyncDisposable
             UseShellExecute = false,
             WorkingDirectory = directory,
         };
-        info.ArgumentList.Add(Path.Combine(directory, "gemini-sidekick.dll"));
+        if (string.IsNullOrEmpty(nativeServer))
+        {
+            info.ArgumentList.Add(Path.Combine(directory, "gemini-sidekick.dll"));
+        }
+
         info.Environment["GEMINI_SIDEKICK_AGY_PATH"] = "dotnet";
         info.Environment["GEMINI_SIDEKICK_AGY_ARGS"] = $"\"{Path.Combine(directory, "FakeAcpAgent.dll")}\" {agentArguments}";
         info.Environment["GEMINI_SIDEKICK_LOG_LEVEL"] = "warn";

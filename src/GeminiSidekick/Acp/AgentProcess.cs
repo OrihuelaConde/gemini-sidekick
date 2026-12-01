@@ -96,12 +96,13 @@ public sealed class AgentProcess : IDisposable
         return null;
     }
 
-    /// <summary>Finds the agent executable on <c>PATH</c> and, failing that, in the places where other tools install it.</summary>
+    /// <summary>Finds the agent executable on <c>PATH</c> and, failing that, in the private copy that T3 Code keeps.</summary>
     /// <param name="command">A command name or a path.</param>
     /// <returns>The full path, or <see langword="null"/> if no copy is found.</returns>
     /// <remarks>
-    /// The fallback applies only to the bare <c>agy</c> command. ACP clients that install agents from the ACP
-    /// Registry, such as T3 Code, keep a private copy of the official binary that isn't on <c>PATH</c>.
+    /// The Antigravity CLI on <c>PATH</c> is the supported setup. The fallback is a convenience for computers
+    /// where T3 Code installed the official binary from the ACP Registry, which doesn't put it on <c>PATH</c>.
+    /// It applies only to the bare <c>agy</c> command.
     /// </remarks>
     public static string? Locate(string command)
     {
@@ -145,7 +146,7 @@ public sealed class AgentProcess : IDisposable
     public static AgentProcess Start(string command, IReadOnlyList<string> arguments)
     {
         string path = Locate(command)
-            ?? throw new FileNotFoundException($"Could not find '{command}' on PATH. Install the Antigravity CLI, or set GEMINI_SIDEKICK_AGY_PATH to the full path of the executable.");
+            ?? throw new FileNotFoundException($"Could not find '{command}' on PATH. Install the Antigravity CLI (https://antigravity.google/docs/getting-started?tab=cli), or set GEMINI_SIDEKICK_AGY_PATH to the full path of its executable.");
 
         var info = new ProcessStartInfo
         {

@@ -1,14 +1,11 @@
 ---
 name: delegate
 description: Delegate a task to Google Gemini through the Gemini Sidekick MCP server. Use when the user asks to hand work to Gemini, wants a second opinion from another model, or wants Gemini to research, review, or implement something in parallel.
-argument-hint: "[task for Gemini]"
 ---
 
 # Delegate a task to Gemini
 
-Delegate the following to Gemini with the `gemini_delegate` tool of the Gemini Sidekick server: $ARGUMENTS
-
-If no task is given above, infer it from the conversation, and ask the user only if the intent is unclear.
+Delegate the user's task to Gemini with the `gemini_delegate` tool of the Gemini Sidekick server. If the user didn't state the task, infer it from the conversation, and ask only if the intent is unclear.
 
 ## Decide whether to delegate
 
@@ -46,3 +43,12 @@ Before you use `accept-edits` or `full-access`, confirm that the user asked for 
 5. To ask a follow-up that needs Gemini's earlier context, call `gemini_delegate` again with the `sessionId` from the result.
 
 If a call fails, run `gemini_status` and relay its diagnosis. A sign-in error means the user must complete the Google sign-in in the browser window that Antigravity opens, then retry.
+
+## If the Gemini Sidekick tools aren't available
+
+The skill doesn't include the server. If no `gemini_delegate` tool is available, don't try to reach Gemini another way. Tell the user that Gemini Sidekick isn't connected, and give them these steps:
+
+1. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), and run `agy` once to sign in.
+2. Download Gemini Sidekick for their system from the [install table](https://github.com/OrihuelaConde/gemini-sidekick#install).
+3. In Claude Desktop, open the downloaded `.mcpb` file and click **Install**. In Claude Code, extract the archive and run `claude mcp add gemini-sidekick -- PATH_TO_EXECUTABLE`.
+4. Start a new session and ask again.

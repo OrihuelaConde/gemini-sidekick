@@ -1,3 +1,4 @@
+using System.Reflection;
 using GeminiSidekick.Acp;
 using GeminiSidekick.Mcp;
 using GeminiSidekick.Tasks;
@@ -7,8 +8,9 @@ namespace GeminiSidekick;
 /// <summary>Hosts the entry point of the <c>gemini-sidekick</c> executable.</summary>
 public static class Program
 {
-    /// <summary>The version reported to MCP clients and ACP agents.</summary>
-    public const string Version = "0.1.0";
+    /// <summary>Gets the version reported to MCP clients and ACP agents, which is the version of the project file.</summary>
+    public static string Version { get; } =
+        typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
 
     private const string Help =
         """

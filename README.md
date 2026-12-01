@@ -1,101 +1,118 @@
 # Gemini Sidekick
 
-Gemini Sidekick is a plugin for Claude Code and Claude Desktop that lets Claude delegate tasks to Google Gemini models. It is a local Model Context Protocol (MCP) server that acts as an Agent Client Protocol (ACP) client of the official Antigravity CLI (`agy acp`), and it uses the Google sign-in that the Antigravity CLI already has on your computer.
-
-The server is a single native Windows executable, built with .NET 10 Native AOT. It needs no runtime, and it never reads or stores Google credentials.
-
-Gemini Sidekick is an independent project. It isn't affiliated with, or endorsed by, Google or Anthropic. Gemini and Antigravity are trademarks of Google LLC, and Claude is a trademark of Anthropic, PBC.
+Gemini Sidekick lets Claude delegate tasks to Google Gemini models. It is a local Model Context Protocol (MCP) server that acts as an Agent Client Protocol (ACP) client of the official Antigravity CLI (`agy acp`), and it uses the Google sign-in that the Antigravity CLI already has on your computer. It works in Claude Desktop and in Claude Code.
 
 ```text
 Claude Code or Claude Desktop
-  └─ gemini-sidekick.exe      MCP server over stdio
+  └─ gemini-sidekick          MCP server over stdio
        └─ agy acp             official Antigravity ACP agent, unmodified
             └─ Gemini models
 ```
 
-## Terms of service
+## Features
 
-The [Antigravity additional terms](https://antigravity.google/terms) permit this design. Clause 6 allows running the unmodified Antigravity harness through its supported interfaces, and names "calling it as a tool or subagent from another harness" as a permitted use, along with wrapping it through the Agent Client Protocol.
+- Delegates whole tasks, such as reviews, investigations, and implementations, to Gemini. Antigravity runs each task as an autonomous agent with its own tools.
+- Waits for the result, or runs tasks in the background while Claude keeps working.
+- Limits what Gemini can do with three permission levels. The default level is read-only.
+- Keeps Gemini's context between tasks when Claude sends a follow-up to the same session.
+- Never reads or stores Google credentials. The Antigravity CLI performs the sign-in and keeps the tokens.
+- Ships as one native executable per platform: there's no .NET runtime to install.
 
-The same clause prohibits three things. Gemini Sidekick is built to stay clear of each one:
+## Install
 
-| The terms prohibit | What Gemini Sidekick does |
-|---|---|
-| Using Antigravity credentials, such as OAuth tokens, in third-party software outside the official runtime | It never reads, stores, or forwards credentials. `agy` performs the sign-in and keeps the tokens. |
-| Modifying or bypassing the runtime, or using the harness as a raw model proxy for an external agent loop or inference backend | It starts the unmodified `agy acp` binary and delegates whole tasks. Antigravity runs its own agent loop with its own tools, system prompt, and sandbox. The server exposes no completion-style interface and no way to turn the agent's tools off. |
-| Sharing, pooling, or reselling individual entitlements across users | It runs on your computer with your own sign-in, for a single user. |
+Before you install Gemini Sidekick, install the Antigravity CLI and sign in, as described in [Requirements](#requirements).
 
-Keep your own usage inside those limits. Delegate tasks for the agent to carry out, and don't script the tools into a loop that uses Gemini as a text-generation backend for another agent.
+Find your system in the following table, and download the file for the app where you use Claude. Each link downloads the file from the latest release.
 
-According to the terms, a violation can lead to a suspension of Antigravity access, with an appeal path, and doesn't affect the rest of the Google account. This section describes the project's design and isn't legal advice. Read the terms yourself, because they change: an earlier version prohibited this usage, and [analisis-viabilidad.md](analisis-viabilidad.md) (in Spanish) records that history.
+| System | Claude Desktop | Claude Code |
+|--------|----------------|-------------|
+| Windows (x64) | [Download (.mcpb)][win-x64-mcpb] | [Download (.zip)][win-x64-zip] |
+| Windows (arm64) | [Download (.mcpb)][win-arm64-mcpb] | [Download (.zip)][win-arm64-zip] |
+| macOS with Apple Silicon | [Download (.mcpb)][osx-arm64-mcpb] | [Download (.tar.gz)][osx-arm64-tgz] |
+| macOS with an Intel processor | [Download (.mcpb)][osx-x64-mcpb] | [Download (.tar.gz)][osx-x64-tgz] |
+| Linux (x64) | [Download (.mcpb)][linux-x64-mcpb] | [Download (.tar.gz)][linux-x64-tgz] |
+| Linux (arm64) | [Download (.mcpb)][linux-arm64-mcpb] | [Download (.tar.gz)][linux-arm64-tgz] |
 
-## Requirements
+To check which Mac you have, choose **Apple menu > About This Mac**. A **Chip** line that starts with Apple, such as Apple M2, means Apple Silicon. A **Processor** line that names Intel means an Intel processor.
 
-- Windows 10 or Windows 11, x64.
-- The [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) with ACP support, version 1.5 or later. To check it, run `agy acp --help`. The Antigravity desktop app doesn't include the CLI.
-- A completed sign-in in the Antigravity CLI.
-- To build from source: the .NET 10 SDK and the **Desktop development with C++** workload of Visual Studio, which Native AOT uses to link the executable.
+Claude Desktop for Linux is a beta for Ubuntu and Debian.
 
-## Build
+To verify a download, compare its SHA-256 hash with the one in `SHA256SUMS.txt`, on the [releases page](https://github.com/OrihuelaConde/gemini-sidekick/releases/latest).
 
-To build the executable and both packages, run the publish script from the repository root:
+[win-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.mcpb
+[win-x64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.zip
+[win-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-arm64.mcpb
+[win-arm64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-arm64.zip
+[osx-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-arm64.mcpb
+[osx-arm64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-arm64.tar.gz
+[osx-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-x64.mcpb
+[osx-x64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-x64.tar.gz
+[linux-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-x64.mcpb
+[linux-x64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-x64.tar.gz
+[linux-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-arm64.mcpb
+[linux-arm64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-arm64.tar.gz
 
-```powershell
-.\scripts\publish.ps1
+### Claude Desktop
+
+To add Gemini Sidekick to Claude Desktop, install its extension:
+
+1. Download the extension for your system from the table in [Install](#install).
+2. Open the file. Claude Desktop shows the extension's details.
+3. Click **Install**.
+4. Optional: In the extension's settings, set the path of the `agy` executable, the default permission level, and the default model.
+
+### Claude Code
+
+To add Gemini Sidekick to Claude Code, register the executable as an MCP server:
+
+1. Download the archive for your system from the table in [Install](#install), and extract it to a folder that you keep.
+2. Run the following command:
+
+   ```bash
+   claude mcp add gemini-sidekick -- PATH_TO_EXECUTABLE
+   ```
+
+   Replace `PATH_TO_EXECUTABLE` with the full path of `gemini-sidekick` (or `gemini-sidekick.exe` on Windows) in that folder.
+
+3. Run `/mcp` in a session and confirm that the `gemini-sidekick` server is connected.
+
+### The skills
+
+The skills are optional. The server works without them, but they tell Claude how to write a task for Gemini, which permission level to choose, and what to tell you when the server isn't reachable.
+
+To add the skills to Claude Code, install the `gemini-sidekick` plugin from the `orihuelaconde` marketplace. First, add the marketplace:
+
+```bash
+claude plugin marketplace add OrihuelaConde/claude-plugins
 ```
 
-The script runs the tests and produces three outputs:
+Then install the plugin:
 
-| Output | Purpose |
-|---|---|
-| `artifacts\publish\win-x64\gemini-sidekick.exe` | The standalone MCP server |
-| `plugin\server\gemini-sidekick.exe` | The copy that the Claude Code plugin starts |
-| `artifacts\gemini-sidekick.mcpb` | The extension bundle for Claude Desktop |
+```bash
+claude plugin install gemini-sidekick@orihuelaconde
+```
 
-## Check the setup
+The plugin carries only the skills. It doesn't include or start the server.
 
-To verify that the server can reach Antigravity before you install anything, run the `doctor` command:
+### Check the setup
 
-```powershell
-.\artifacts\publish\win-x64\gemini-sidekick.exe doctor
+To verify that the server can reach Antigravity, run the `doctor` command of the executable:
+
+```bash
+gemini-sidekick doctor
 ```
 
 The command finds `agy`, starts the ACP agent, and creates a session. If the agent needs a sign-in, it opens a browser window. The first start of the agent can take up to a minute.
 
 To test a full round trip, send a prompt:
 
-```powershell
-.\artifacts\publish\win-x64\gemini-sidekick.exe doctor --prompt "Say hello in one sentence"
+```bash
+gemini-sidekick doctor --prompt "Say hello in one sentence"
 ```
-
-## Install in Claude Code
-
-The repository is a plugin marketplace with a single plugin. To install the plugin from your local clone, follow these steps:
-
-1. Build the executable with `.\scripts\publish.ps1`.
-2. In Claude Code, add the marketplace. Replace `REPO_PATH` with the full path of your clone:
-
-   ```text
-   /plugin marketplace add REPO_PATH
-   ```
-
-3. Install the plugin:
-
-   ```text
-   /plugin install gemini-sidekick@gemini-sidekick
-   ```
-
-4. Run `/mcp` and confirm that the `plugin:gemini-sidekick:gemini` server is connected.
-
-Claude Code loads a plugin from a local marketplace in place, so a rebuild takes effect after `/reload-plugins`. To try the plugin without installing it, start Claude Code with `claude --plugin-dir REPO_PATH\plugin`.
-
-## Install in Claude Desktop
-
-To install the extension, open **Settings > Extensions > Advanced settings**, click **Install Extension**, and select `artifacts\gemini-sidekick.mcpb`. The extension settings accept the path of `agy.exe`, the default permission level, and the default model.
 
 ## Use
 
-Ask Claude to delegate in plain language, for example "ask Gemini to review this diff" or "have Gemini investigate why the import job is slow". The plugin also adds two skills to Claude Code:
+Ask Claude to delegate in plain language, for example "ask Gemini to review this diff" or "have Gemini investigate why the import job is slow". The optional plugin adds two skills to Claude Code:
 
 | Skill | Purpose |
 |---|---|
@@ -129,7 +146,7 @@ The server always answers with a one-time option, so a decision never outlives i
 
 ## Configure
 
-The server reads its configuration from environment variables. Set them in your user environment, or in the extension settings of Claude Desktop.
+The server reads its configuration from environment variables. In Claude Desktop, the extension's settings cover the agent path, the default permission level, and the default model. In Claude Code, add a variable to the registration command, for example `claude mcp add gemini-sidekick -e GEMINI_SIDEKICK_DEFAULT_PERMISSION=accept-edits -- PATH_TO_EXECUTABLE`.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -143,12 +160,50 @@ The server reads its configuration from environment variables. Set them in your 
 | `GEMINI_SIDEKICK_LOG_LEVEL` | `info` | `warn`, `info`, `debug`, or `trace` |
 | `GEMINI_SIDEKICK_LOG_FILE` | None | File that receives a copy of the log |
 
+## Terms of service
+
+The [Antigravity additional terms](https://antigravity.google/terms) permit this design. Clause 6 allows running the unmodified Antigravity harness through its supported interfaces, and names "calling it as a tool or subagent from another harness" as a permitted use, along with wrapping it through the Agent Client Protocol.
+
+The same clause prohibits three things. Gemini Sidekick is built to stay clear of each one:
+
+| The terms prohibit | What Gemini Sidekick does |
+|---|---|
+| Using Antigravity credentials, such as OAuth tokens, in third-party software outside the official runtime | It never reads, stores, or forwards credentials. `agy` performs the sign-in and keeps the tokens. |
+| Modifying or bypassing the runtime, or using the harness as a raw model proxy for an external agent loop or inference backend | It starts the unmodified `agy acp` binary and delegates whole tasks. Antigravity runs its own agent loop with its own tools, system prompt, and sandbox. The server exposes no completion-style interface and no way to turn the agent's tools off. |
+| Sharing, pooling, or reselling individual entitlements across users | It runs on your computer with your own sign-in, for a single user. |
+
+Keep your own usage inside those limits. Delegate tasks for the agent to carry out, and don't script the tools into a loop that uses Gemini as a text-generation backend for another agent.
+
+According to the terms, a violation can lead to a suspension of Antigravity access, with an appeal path, and doesn't affect the rest of the Google account. This section describes the project's design and isn't legal advice. Read the terms yourself, because they change: an earlier version prohibited this usage, and [analisis-viabilidad.md](analisis-viabilidad.md) (in Spanish) records that history.
+
+## Privacy
+
+Gemini Sidekick runs on your computer and has no network code of its own. It passes each task's text and working directory to the Antigravity CLI over standard input and output. The Antigravity CLI sends the task, and the files that the agent reads while it works, to Google under your Antigravity account and Google's terms.
+
+The server collects no telemetry and keeps tasks only in memory. It writes a log file only if you set `GEMINI_SIDEKICK_LOG_FILE`. At the `trace` level, that log contains the full text of tasks and results.
+
+## Requirements
+
+- Windows 10 or later, macOS, or Linux, on an x64 or arm64 processor.
+- The [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) for your system, with ACP support. To check it, run `agy acp --help`. The Antigravity desktop app doesn't include the CLI. On macOS and Linux, the following command installs it:
+
+  ```bash
+  curl -fsSL https://antigravity.google/cli/install.sh | bash
+  ```
+
+  For Windows, the Antigravity quickstart has the PowerShell command.
+- A completed sign-in in the Antigravity CLI. To sign in, run `agy` once, or run `agy acp --login`.
+
+Gemini Sidekick has been verified with `agy` 1.5.14 on Windows x64. The builds for the other systems pass the same tests against a scripted agent.
+
 ## Troubleshoot
 
-- **`Could not find 'agy' on PATH`:** Claude Desktop and Claude Code don't always inherit your terminal's `PATH`. Set `GEMINI_SIDEKICK_AGY_PATH` to the output of `where.exe agy`. If `agy` isn't on `PATH`, the server falls back to the copy that T3 Code installs under `%USERPROFILE%\.t3\tools\antigravity-acp`.
+- **`Could not find 'agy' on PATH`:** Claude Desktop and Claude Code don't always inherit your terminal's `PATH`. Set `GEMINI_SIDEKICK_AGY_PATH`, or the agent path in the extension's settings, to the full path of the executable. To find it, run `where.exe agy` on Windows or `which agy` on macOS and Linux.
 - **The first delegation is slow:** The agent starts on the first task and stays running for the rest of the session. A cold start can take up to a minute.
 - **Sign-in errors:** Complete the Google sign-in in the browser window that Antigravity opens, then retry. Alternatively, run `agy acp --login` in a terminal.
-- **Unexpected behavior:** Set `GEMINI_SIDEKICK_LOG_LEVEL` to `trace` and `GEMINI_SIDEKICK_LOG_FILE` to a file path. The log records every JSON-RPC message of both protocols. The agent writes its own log to `%USERPROFILE%\.gemini\antigravity-cli\log`.
+- **Unexpected behavior:** Set `GEMINI_SIDEKICK_LOG_LEVEL` to `trace` and `GEMINI_SIDEKICK_LOG_FILE` to a file path. The log records every JSON-RPC message of both protocols. The agent writes its own log under `.gemini/antigravity-cli/log` in your home directory.
+
+Optional: if you use T3 Code on Windows and haven't installed the Antigravity CLI, the server finds the copy of `agy` that T3 Code keeps under `%USERPROFILE%\.t3\tools\antigravity-acp`. That copy moves when T3 Code updates, so install the Antigravity CLI for a stable setup.
 
 ## How it works
 
@@ -168,22 +223,37 @@ The source is organized as follows:
 | `src/GeminiSidekick/Tasks` | Task registry, permission policy, and result rendering |
 | `tests/FakeAcpAgent` | Scripted ACP agent that speaks versions 1 and 2 |
 | `tests/GeminiSidekick.Tests` | Integration tests that drive the server over MCP |
-| `plugin` | Claude Code plugin: manifest, skills, and the executable |
-| `mcpb` | Manifest of the Claude Desktop extension |
+| `plugin` | Claude Code plugin: manifest and skills, with no code |
+| `packaging/mcpb` | Manifest and pack script of the Claude Desktop extension |
 
-## Develop
+## Build from source
 
-To run the integration tests, which start the server against the scripted agent, run the following command:
+You need the [.NET 10 SDK](https://dotnet.microsoft.com/download) and the [Native AOT prerequisites](https://learn.microsoft.com/dotnet/core/deploying/native-aot/#prerequisites) for your system. To run the tests, publish the server, and pack the Claude Desktop extension, run these commands from the repository root:
 
-```powershell
+```bash
 dotnet test
 ```
 
-The tests don't need Antigravity or a Google account. The project treats warnings as errors and enables the Native AOT analyzers, so a build fails on code that isn't compatible with Native AOT.
+```bash
+dotnet publish src/GeminiSidekick -c Release -r win-x64 -o out
+```
+
+```bash
+pwsh packaging/mcpb/pack.ps1 -Rid win-x64 -PublishDir out
+```
+
+Replace `win-x64` with the runtime identifier of your system: `win-arm64`, `osx-arm64`, `osx-x64`, `linux-x64`, or `linux-arm64`. Native AOT builds only for the system it runs on.
+
+The tests start the server against a scripted ACP agent, so they don't need Antigravity or a Google account. The project treats warnings as errors and enables the Native AOT analyzers, so a build fails on code that isn't compatible with Native AOT.
 
 ## Limitations
 
-- The plugin supports only the sign-in of the Antigravity CLI. It has no API key mode of its own.
-- The packages target Windows x64. The code builds and passes its tests on Linux, but no package exists for other platforms.
+- The server supports only the sign-in of the Antigravity CLI. It has no API key mode of its own.
 - Tasks don't survive a restart of the server.
 - Gemini receives text prompts only. The server doesn't forward images or MCP servers to the agent.
+
+## License
+
+Gemini Sidekick is released under the [MIT License](LICENSE).
+
+Gemini Sidekick is an independent project, not affiliated with or endorsed by Google or Anthropic. Gemini and Antigravity are trademarks of Google LLC, and Claude is a trademark of Anthropic, PBC. This project uses the names only to say which products it works with.

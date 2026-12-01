@@ -1,0 +1,126 @@
+# Builds the release assets when a version tag (v1.2.3) is pushed: a Native AOT archive and a
+# Claude Desktop extension (.mcpb) per RID. Each build runs the tests first, and again against the
+# published executable. The release is created as a draft to review and publish by hand.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-2025
+            rid: win-x64
+          - os: windows-11-arm
+            rid: win-arm64
+          - os: ubuntu-24.04
+            rid: linux-x64
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+          - os: macos-15
+            rid: osx-arm64
+          - os: macos-15-intel
+            rid: osx-x64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Check that the tag matches the project version and the changelog
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          $project = ([xml](Get-Content src/GeminiSidekick/GeminiSidekick.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+          $manifest = (Get-Content packaging/mcpb/manifest.json -Raw | ConvertFrom-Json).version
+          $plugin = (Get-Content plugin/.claude-plugin/plugin.json -Raw | ConvertFrom-Json).version
+          if ($version -ne $project -or $version -ne $manifest -or $version -ne $plugin) {
+            Write-Error "The tag says $version, the project $project, the extension manifest $manifest, and the plugin $plugin."
+            exit 1
+          }
+          if (-not (Select-String -Path CHANGELOG.md -SimpleMatch "## [$version]" -Quiet)) {
+            Write-Error "CHANGELOG.md has no section for $version."
+            exit 1
+          }
+
+      - name: Install Native AOT prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev zip
+
+      - name: Run the tests
+        run: dotnet test
+
+      - name: Publish with Native AOT
+        run: |
+          if ($IsWindows) { $env:PATH = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer;$env:PATH" }
+          dotnet publish src/GeminiSidekick -c Release -r ${{ matrix.rid }} -o out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Run the tests against the published executable
+        run: |
+          $env:GEMINI_SIDEKICK_TEST_SERVER = Resolve-Path (Join-Path out ($IsWindows ? 'gemini-sidekick.exe' : 'gemini-sidekick'))
+          dotnet test --no-build
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Package the release assets
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          $name = "gemini-sidekick-$version-${{ matrix.rid }}"
+          Remove-Item out/*.pdb, out/*.dbg -ErrorAction SilentlyContinue
+          Remove-Item out/*.dSYM -Recurse -ErrorAction SilentlyContinue
+          Copy-Item LICENSE out/
+          New-Item -ItemType Directory -Force dist | Out-Null
+          if ($IsWindows) {
+            Compress-Archive -Path out/* -DestinationPath "dist/$name.zip"
+          }
+          else {
+            # tar keeps the executable bit.
+            tar -czf "dist/$name.tar.gz" -C out .
+          }
+          pwsh packaging/mcpb/pack.ps1 -Rid ${{ matrix.rid }} -PublishDir out -OutDir dist
+          Get-ChildItem dist | Select-Object Name, Length | Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.rid }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The version's section of CHANGELOG.md, without its heading, becomes the release notes.
+          awk -v heading="## [$version]" 'index($0, heading) == 1 { found = 1; next } found && (/^## \[/ || /^\[[^]]+\]: /) { exit } found' CHANGELOG.md > notes.md
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" ./* \
+            --draft \
+            --notes-file ../notes.md \
+            --title "Gemini Sidekick $version"

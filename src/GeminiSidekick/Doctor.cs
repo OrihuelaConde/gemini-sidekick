@@ -38,14 +38,14 @@ public static class Doctor
         string? path = AgentProcess.Locate(settings.AgentCommand);
         if (path is null)
         {
-            Console.WriteLine($"[FAIL] '{settings.AgentCommand}' isn't on PATH. Install the Antigravity CLI or set GEMINI_SIDEKICK_AGY_PATH.");
+            Console.WriteLine($"[FAIL] '{settings.AgentCommand}' isn't on PATH. Install the Antigravity CLI (https://antigravity.google/docs/getting-started?tab=cli), or set GEMINI_SIDEKICK_AGY_PATH to the full path of its executable.");
             return 1;
         }
 
         Console.WriteLine($"[ OK ] Found the agent executable: {path}");
         if (AgentProcess.Resolve(settings.AgentCommand) is null)
         {
-            Console.WriteLine("       It isn't on PATH. This copy belongs to another ACP client and moves when that client updates.");
+            Console.WriteLine("       It isn't on PATH. This copy belongs to T3 Code and moves when T3 Code updates. Install the Antigravity CLI for a stable setup.");
         }
 
         await using var client = new AcpClient(settings);

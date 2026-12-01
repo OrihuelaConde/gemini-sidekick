@@ -1,0 +1,77 @@
+# Runs the integration tests, publishes the server with Native AOT for each desktop RID, runs the
+# tests again against the published executable, and packs the Claude Desktop extension.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            rid: win-x64
+          - os: windows-11-arm
+            rid: win-arm64
+          - os: ubuntu-24.04
+            rid: linux-x64
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+          - os: macos-15
+            rid: osx-arm64
+          - os: macos-15-intel
+            rid: osx-x64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Native AOT prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev zip
+
+      - name: Run the tests
+        run: dotnet test
+
+      - name: Publish with Native AOT
+        run: |
+          if ($IsWindows) { $env:PATH = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer;$env:PATH" }
+          dotnet publish src/GeminiSidekick -c Release -r ${{ matrix.rid }} -o out 2>&1 | Tee-Object publish.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Select-String -Path publish.log -Pattern 'warning IL[23]\d{3}' -Quiet) {
+            Write-Error 'The publish reported trim or AOT warnings.'
+            exit 1
+          }
+
+      - name: Run the tests against the published executable
+        run: |
+          $server = Resolve-Path (Join-Path out ($IsWindows ? 'gemini-sidekick.exe' : 'gemini-sidekick'))
+          & $server --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:GEMINI_SIDEKICK_TEST_SERVER = $server
+          dotnet test --no-build
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Pack the Claude Desktop extension
+        run: |
+          pwsh packaging/mcpb/pack.ps1 -Rid ${{ matrix.rid }} -PublishDir out -OutDir dist
+          Get-ChildItem out, dist -File | Select-Object Name, Length | Format-Table -AutoSize
