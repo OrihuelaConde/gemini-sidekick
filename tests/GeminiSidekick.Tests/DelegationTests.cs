@@ -254,6 +254,21 @@ public sealed class DelegationTests
         }
     }
 
+    [Fact]
+    public async Task WarnsWhenPermissionEnforcementIsOff()
+    {
+        // The harness sets custom agent arguments and no data directory, which turns enforcement off.
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string status, _) = await mcp.CallAsync("gemini_status", []);
+        Assert.Contains("WARNING: Permission enforcement is off.", status);
+
+        (string readOnly, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory });
+        Assert.Contains("Permission enforcement is off.", readOnly);
+
+        (string fullAccess, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory, ["permission"] = "full-access" });
+        Assert.DoesNotContain("Permission enforcement is off.", fullAccess);
+    }
+
     [Theory]
     [InlineData("antigravity-cli", null)]
     [InlineData("Antigravity", null)]

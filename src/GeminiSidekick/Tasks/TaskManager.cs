@@ -134,6 +134,11 @@ public sealed class TaskManager
 
         session.Permission = permission ?? session.Permission ?? _settings.DefaultPermission;
 
+        if (_settings.AgentDataDirectory is null && session.Permission != PermissionLevel.FullAccess)
+        {
+            notes.Add($"Permission enforcement is off. {Settings.EnforcementOffReason}");
+        }
+
         // State the level in every prompt as well: a follow-up can change the level of a session, and
         // agents other than Antigravity don't take system instructions.
         text = $"{PermissionPolicy.Instructions(session.Permission.Value)}\n\n{text}";

@@ -234,7 +234,7 @@ public sealed class McpServer
         text.AppendLine($"Agent command: {_settings.AgentCommand} {string.Join(' ', _settings.AgentArguments)}");
         text.AppendLine(_settings.AgentDataDirectory is { } dataDirectory
             ? $"Permission enforcement: the agent asks before every edit and command (settings in ~/.gemini/{dataDirectory})"
-            : "Permission enforcement: off. The agent uses its own settings and may edit files without asking.");
+            : $"WARNING: Permission enforcement is off. {Settings.EnforcementOffReason}");
 
         string? failure = null;
         try

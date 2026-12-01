@@ -33,6 +33,12 @@ public sealed class Settings
     /// </remarks>
     public string? AgentDataDirectory { get; private init; } = "gemini-sidekick";
 
+    /// <summary>Explains what a missing agent data directory means for the permission levels, and how to get it back.</summary>
+    public const string EnforcementOffReason =
+        "The agent runs with its own settings, so it can edit files without asking and the read-only and accept-edits levels can't stop it. "
+        + "This happens when GEMINI_SIDEKICK_AGY_DATA_DIR is 'none', or when GEMINI_SIDEKICK_AGY_ARGS is set without it. "
+        + "To turn enforcement back on, set GEMINI_SIDEKICK_AGY_DATA_DIR=gemini-sidekick.";
+
     /// <summary>Gets the identifier of the ACP authentication method to use when the agent requires sign-in.</summary>
     public string AuthMethod { get; private init; } = "oauth-personal";
 
