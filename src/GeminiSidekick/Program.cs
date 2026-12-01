@@ -33,6 +33,7 @@ public static class Program
           GEMINI_SIDEKICK_DEFAULT_MODEL        Model for tasks that don't name one.
           GEMINI_SIDEKICK_DEFAULT_WAIT         Seconds that a blocking delegation waits. Default: 240
           GEMINI_SIDEKICK_START_TIMEOUT        Seconds to wait for the agent to start. Default: 120
+          GEMINI_SIDEKICK_LOGIN_WAIT           Seconds to wait for the Google sign-in. Default: 120
           GEMINI_SIDEKICK_LOG_LEVEL            warn, info, debug, or trace. Default: info
           GEMINI_SIDEKICK_LOG_FILE             File that receives a copy of the log.
         """;

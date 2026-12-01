@@ -162,6 +162,7 @@ The server reads its configuration from environment variables. In Claude Desktop
 | `GEMINI_SIDEKICK_DEFAULT_MODEL` | Agent's current model | Model for tasks that don't specify one |
 | `GEMINI_SIDEKICK_DEFAULT_WAIT` | `240` | Seconds that a blocking delegation waits |
 | `GEMINI_SIDEKICK_START_TIMEOUT` | `120` | Seconds to wait for the agent to start |
+| `GEMINI_SIDEKICK_LOGIN_WAIT` | `120` | Seconds that a delegation waits for you to complete the Google sign-in |
 | `GEMINI_SIDEKICK_LOG_LEVEL` | `info` | `warn`, `info`, `debug`, or `trace` |
 | `GEMINI_SIDEKICK_LOG_FILE` | None | File that receives a copy of the log |
 
@@ -211,7 +212,7 @@ Gemini Sidekick has been verified with `agy` 1.5.14 on Windows x64. The builds f
 
 - **`Could not find 'agy'`:** The server looks for `agy` on the `PATH`, and then in the folder where the Antigravity installer puts it: `%LOCALAPPDATA%\agy\bin` on Windows, and `~/.local/bin` on macOS and Linux. If your copy is elsewhere, set `GEMINI_SIDEKICK_AGY_PATH`, or the agent path in the extension's settings, to the full path of the executable. To find it, run `where.exe agy` on Windows or `which agy` on macOS and Linux.
 - **The first delegation is slow:** The agent starts on the first task and stays running for the rest of the session. A cold start can take up to a minute.
-- **Sign-in errors:** Complete the Google sign-in in the browser window that Antigravity opens, then retry. Alternatively, run `agy acp --login` in a terminal.
+- **Sign-in errors:** If the Antigravity CLI has no sign-in, the first delegation opens a browser window for it and waits up to two minutes. Complete the Google sign-in there. If the wait runs out, the sign-in stays open, and the next delegation works once you finish it. Alternatively, run `agy acp --login` in a terminal.
 - **Unexpected behavior:** Set `GEMINI_SIDEKICK_LOG_LEVEL` to `trace` and `GEMINI_SIDEKICK_LOG_FILE` to a file path. The log records every JSON-RPC message of both protocols. The agent writes its own log under `.gemini/antigravity-cli/log` in your home directory.
 
 Optional: if you use T3 Code on Windows and haven't installed the Antigravity CLI, the server finds the copy of `agy` that T3 Code keeps under `%USERPROFILE%\.t3\tools\antigravity-acp`. That copy moves when T3 Code updates, so install the Antigravity CLI for a stable setup.

@@ -129,7 +129,7 @@ public sealed class AcpClient : IAsyncDisposable
         }
         catch (JsonRpcException ex) when (IsAuthenticationError(ex))
         {
-            await LoginAsync(TimeSpan.FromSeconds(20), cancellationToken).ConfigureAwait(false);
+            await LoginAsync(_settings.LoginWait, cancellationToken).ConfigureAwait(false);
             return await SendNewSessionAsync(workingDirectory, cancellationToken).ConfigureAwait(false);
         }
     }

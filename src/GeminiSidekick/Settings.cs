@@ -34,6 +34,9 @@ public sealed class Settings
     /// <summary>Gets the time to wait for the agent process to answer <c>initialize</c>.</summary>
     public TimeSpan StartTimeout { get; private init; } = TimeSpan.FromSeconds(120);
 
+    /// <summary>Gets the time that a delegation waits for the user to complete the agent's sign-in.</summary>
+    public TimeSpan LoginWait { get; private init; } = TimeSpan.FromSeconds(120);
+
     /// <summary>Gets the time that a blocking delegation waits when the caller doesn't specify a timeout.</summary>
     public TimeSpan DefaultWait { get; private init; } = TimeSpan.FromSeconds(240);
 
@@ -51,6 +54,7 @@ public sealed class Settings
             DefaultPermission = TryParsePermission(Read("GEMINI_SIDEKICK_DEFAULT_PERMISSION"), out PermissionLevel level) ? level : defaults.DefaultPermission,
             DefaultModel = Read("GEMINI_SIDEKICK_DEFAULT_MODEL"),
             StartTimeout = ReadSeconds("GEMINI_SIDEKICK_START_TIMEOUT") ?? defaults.StartTimeout,
+            LoginWait = ReadSeconds("GEMINI_SIDEKICK_LOGIN_WAIT") ?? defaults.LoginWait,
             DefaultWait = ReadSeconds("GEMINI_SIDEKICK_DEFAULT_WAIT") ?? defaults.DefaultWait,
         };
     }
