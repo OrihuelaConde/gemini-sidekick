@@ -71,7 +71,7 @@ public static class PermissionPolicy
     };
 
     // Options that make an otherwise read-only command write a file or start another program.
-    private static readonly string[] UnsafeOptions = ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fls", "-o", "--output", "--pre", "--ext-diff", "-outfile", "-out"];
+    private static readonly string[] UnsafeOptions = ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fls", "-o", "--output", "--pre", "--ext-diff", "--textconv", "-outfile", "-out"];
 
     /// <summary>Determines whether a shell command line only reads, so that it is safe at every permission level.</summary>
     /// <param name="commandLine">The command line that the agent wants to run.</param>

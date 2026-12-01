@@ -273,6 +273,12 @@ public sealed class DelegationTests
     [InlineData("ls $(rm x)", false)]
     [InlineData("Get-ChildItem | ForEach-Object { Remove-Item $_ }", false)]
     [InlineData("./ls", false)]
+    [InlineData("Get-Content a.txt | Set-Content b.txt", false)]
+    [InlineData("Get-ChildItem | Remove-Item", false)]
+    [InlineData("git log --textconv", false)]
+    [InlineData("git status -uall", true)]
+    [InlineData("findstr /s /i \"second\" *", true)]
+    [InlineData("Select-String -Path * -Pattern \"second\"", true)]
     [InlineData("npm test", false)]
     [InlineData("ls & rm x", false)]
     public async Task AllowsOnlyReadOnlyCommandsBelowFullAccess(string command, bool allowed)
