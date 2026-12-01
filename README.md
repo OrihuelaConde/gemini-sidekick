@@ -4,6 +4,8 @@ Gemini Sidekick is a plugin for Claude Code and Claude Desktop that lets Claude 
 
 The server is a single native Windows executable, built with .NET 10 Native AOT. It needs no runtime, and it never reads or stores Google credentials.
 
+Gemini Sidekick is an independent project. It isn't affiliated with, or endorsed by, Google or Anthropic. Gemini and Antigravity are trademarks of Google LLC, and Claude is a trademark of Anthropic, PBC.
+
 ```text
 Claude Code or Claude Desktop
   └─ gemini-sidekick.exe      MCP server over stdio
