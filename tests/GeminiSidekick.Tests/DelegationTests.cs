@@ -439,4 +439,16 @@ public sealed class DelegationTests
         Assert.Contains("The command was rejected.", text);
         Assert.Contains("read a file outside the working directory", text);
     }
+
+    [Fact]
+    public async Task FailsATaskThatStopsAfterADeniedOperationWithoutAnAnswer()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string denied, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "QUIET[npm test]", ["cwd"] = WorkingDirectory });
+        Assert.Contains("FAILED", denied);
+        Assert.Contains("Gemini stopped after the denied operation and wrote no answer", denied);
+
+        (string allowed, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "QUIET[git status]", ["cwd"] = WorkingDirectory });
+        Assert.Contains("COMPLETED", allowed);
+    }
 }

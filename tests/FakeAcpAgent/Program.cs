@@ -10,6 +10,7 @@
 //   RUN    asks permission for a shell command without declaring a tool kind.
 //   CMD[x] asks permission to run the shell command x, with the command line in rawInput as Antigravity sends it.
 //   READ[x] asks permission to read the file x, with the path in locations as Antigravity sends it.
+//   QUIET[x] asks permission to run the shell command x, and says nothing if the answer is no.
 //   OUTAGE answers with a service error, as Antigravity does when its backend fails.
 //   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
 //   RULES  reports the system instructions that the session received.
@@ -242,8 +243,11 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
 
     try
     {
-        Chunk(sessionId, "Echo: ");
-        Chunk(sessionId, text);
+        if (!text.Contains("QUIET["))
+        {
+            Chunk(sessionId, "Echo: ");
+            Chunk(sessionId, text);
+        }
 
         if (text.Contains("EDIT"))
         {
@@ -271,6 +275,18 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             string path = text[(readStart + 5)..text.LastIndexOf(']')];
             bool allowed = await AskAsync(sessionId, "call-read", $"File {path}", "read", path);
             Chunk(sessionId, allowed ? "\nThe file was read." : "\nThe read was rejected.");
+        }
+
+        int quietStart = text.IndexOf("QUIET[", StringComparison.Ordinal);
+        if (quietStart >= 0)
+        {
+            // Antigravity ends the turn without a message when it is denied an operation.
+            string commandLine = text[(quietStart + 6)..text.LastIndexOf(']')];
+            bool allowed = await AskAsync(sessionId, "call-quiet", commandLine, "execute", null, commandLine);
+            if (allowed)
+            {
+                Chunk(sessionId, "\nThe command ran.");
+            }
         }
 
         if (text.Contains("OUTAGE"))

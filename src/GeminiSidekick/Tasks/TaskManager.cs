@@ -263,6 +263,14 @@ public sealed class TaskManager
                 error = $"Antigravity's service returned an error instead of an answer: {serviceError} Try again, or pick another model.";
             }
 
+            // Antigravity ends the turn without a word when it is denied an operation, so the task did nothing useful.
+            if (state == TaskState.Completed && task.StoppedOnDenial())
+            {
+                state = TaskState.Failed;
+                error = "Gemini stopped after the denied operation and wrote no answer, so the task is incomplete. "
+                    + "Rephrase the task so that it fits the permission level, or raise the level if the user agrees.";
+            }
+
             task.Finish(state, stopReason, error);
         }
         catch (JsonRpcException ex)

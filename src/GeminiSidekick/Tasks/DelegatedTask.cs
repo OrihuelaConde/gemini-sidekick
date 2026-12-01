@@ -218,6 +218,16 @@ public sealed partial class DelegatedTask
         }
     }
 
+    /// <summary>Tells whether the agent was denied an operation and then ended the turn without an answer.</summary>
+    /// <returns><see langword="true"/> if the task has a denied operation and no output.</returns>
+    public bool StoppedOnDenial()
+    {
+        lock (_gate)
+        {
+            return _toolCalls.Values.Any(call => call.Denied) && _messages.All(m => m.Text.ToString().Trim().Length == 0);
+        }
+    }
+
     /// <summary>Finds a service error that the agent sent as the last message of the turn.</summary>
     /// <returns>The error text, such as <c>NOT_FOUND (code 404): ...</c>, or <see langword="null"/> if the last message is an answer.</returns>
     public string? ServiceError()
@@ -328,7 +338,7 @@ public sealed partial class DelegatedTask
                 text.AppendLine(State == TaskState.Running
                     ? "Gemini hasn't written any output yet."
                     : denied
-                        ? "Gemini stopped after the denied operation and wrote no output, so the task is incomplete."
+                        ? "Gemini wrote no output."
                         : "Gemini finished without writing any output.");
             }
             else
