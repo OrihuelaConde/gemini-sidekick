@@ -18,8 +18,10 @@ Ask Gemini for an independent code review with the `gemini_delegate` tool of the
 
 ## If the Gemini Sidekick tools aren't available
 
-If no `gemini_delegate` tool is available, don't try to reach Gemini another way. Tell the user that the Gemini Sidekick server isn't connected, and give them these steps:
+This skill is part of the Gemini Sidekick plugin, and the plugin includes the server. A missing `gemini_delegate` tool therefore means that the server didn't start, not that the user skipped an installation step. Don't try to reach Gemini another way. Tell the user that the Gemini Sidekick server isn't connected, and help them find the cause:
 
-1. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), and run `agy` once to sign in.
-2. In Claude Code, run `/mcp` and check the `gemini` server of the `gemini-sidekick` plugin. If it failed to start, run `/reload-plugins`.
-3. In Claude Desktop, install the extension for their system from the [install table](https://github.com/OrihuelaConde/gemini-sidekick#install).
+1. Ask the user to run `/mcp` and look at the `gemini` server of the `gemini-sidekick` plugin. If the server is listed as failed, `/reload-plugins` or a new session starts it again.
+2. If the server isn't listed at all, the installed copy of the plugin has no server. That happens when the plugin is loaded from the source repository instead of the marketplace. The fix is to install it with `claude plugin install gemini-sidekick@orihuelaconde`, after `claude plugin marketplace add OrihuelaConde/claude-plugins`.
+3. If the session doesn't run on the user's own computer, the server can't start there. Gemini Sidekick needs Claude Code or Claude Desktop on the computer where the Antigravity CLI is installed.
+
+A missing Antigravity CLI or sign-in doesn't hide the tools. In that case the tools are available and a call fails with an error that says what to install or where to sign in.
