@@ -42,13 +42,14 @@ public sealed class TaskManager
     /// <param name="sessionId">The session to continue, or <see langword="null"/> to create a session.</param>
     /// <param name="permission">The permission level, or <see langword="null"/> to use the session's or the default one.</param>
     /// <param name="model">The model to select, or <see langword="null"/> to keep the current one.</param>
+    /// <param name="thinking">The thinking level to select, or <see langword="null"/> to keep the current one.</param>
     /// <param name="cancellationToken">A token that abandons the start before the prompt is sent.</param>
     /// <returns>The running task.</returns>
     /// <exception cref="TaskRequestException">The arguments don't describe a valid task.</exception>
-    public async Task<DelegatedTask> StartAsync(string prompt, string? title, string? workingDirectory, string? sessionId, PermissionLevel? permission, string? model, CancellationToken cancellationToken)
+    public async Task<DelegatedTask> StartAsync(string prompt, string? title, string? workingDirectory, string? sessionId, PermissionLevel? permission, string? model, string? thinking, CancellationToken cancellationToken)
     {
         Session session;
-        string? modelNote = null;
+        List<string> notes = [];
         string text = prompt;
         model ??= sessionId is null ? _settings.DefaultModel : null;
 
@@ -67,7 +68,8 @@ public sealed class TaskManager
         else
         {
             string directory = ResolveDirectory(workingDirectory);
-            JsonObject info = await _client.NewSessionAsync(directory, cancellationToken).ConfigureAwait(false);
+            PermissionLevel initial = permission ?? _settings.DefaultPermission;
+            JsonObject info = await _client.NewSessionAsync(directory, PermissionPolicy.Instructions(initial), cancellationToken).ConfigureAwait(false);
             session = new Session(info.Str("sessionId")!, directory, info);
             _sessions[session.Id] = session;
             KnownModels = AcpClient.DescribeModels(info);
@@ -83,8 +85,7 @@ public sealed class TaskManager
                 string? selected = await _client.SelectModelAsync(session.Id, session.Info, model, cancellationToken).ConfigureAwait(false);
                 if (selected is null)
                 {
-                    List<string> available = AcpClient.DescribeModels(session.Info);
-                    modelNote = $"Model '{model}' isn't available, so the agent's current model was used. Available models: {(available.Count == 0 ? "none advertised" : string.Join(", ", available))}.";
+                    notes.Add($"Model '{model}' isn't available, so the agent's current model was used. Available models: {Shorten(AcpClient.DescribeModels(session.Info))}.");
                 }
                 else
                 {
@@ -93,11 +94,50 @@ public sealed class TaskManager
             }
             catch (JsonRpcException ex)
             {
-                modelNote = $"The agent rejected model '{model}' ({ex.Message}), so its current model was used.";
+                notes.Add($"The agent rejected model '{model}' ({ex.Message}), so its current model was used.");
+            }
+        }
+
+        // The thinking level goes after the model, because selecting a model can reset the level.
+        if (thinking is not null)
+        {
+            try
+            {
+                string? selected = await _client.SelectThinkingAsync(session.Id, session.Info, thinking, cancellationToken).ConfigureAwait(false);
+                if (selected is null)
+                {
+                    List<string> levels = AcpClient.DescribeThinkingLevels(session.Info);
+                    notes.Add(levels.Count == 0
+                        ? $"The agent doesn't offer a thinking level, so '{thinking}' was ignored."
+                        : $"Thinking level '{thinking}' isn't available, so the current level was used. Available levels: {string.Join(", ", levels)}.");
+                }
+                else
+                {
+                    session.Thinking = selected;
+
+                    // Antigravity's model identifiers end with a thinking level. Keep the label consistent.
+                    foreach (string level in AcpClient.DescribeThinkingLevels(session.Info))
+                    {
+                        if (session.Model is { } current && current.EndsWith("-" + level, StringComparison.OrdinalIgnoreCase))
+                        {
+                            session.Model = current[..^level.Length] + selected;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (JsonRpcException ex)
+            {
+                notes.Add($"The agent rejected thinking level '{thinking}' ({ex.Message}), so its current level was used.");
             }
         }
 
         session.Permission = permission ?? session.Permission ?? _settings.DefaultPermission;
+
+        // State the level in every prompt as well: a follow-up can change the level of a session, and
+        // agents other than Antigravity don't take system instructions.
+        text = $"{PermissionPolicy.Instructions(session.Permission.Value)}\n\n{text}";
+
         var task = new DelegatedTask
         {
             Id = $"task-{Interlocked.Increment(ref _nextTask)}",
@@ -106,11 +146,13 @@ public sealed class TaskManager
             WorkingDirectory = session.WorkingDirectory,
             Permission = session.Permission.Value,
             Model = session.Model,
+            Thinking = session.Thinking,
+            ViolationHandler = OnViolation,
         };
 
-        if (modelNote is not null)
+        foreach (string note in notes)
         {
-            task.AddNote(modelNote);
+            task.AddNote(note);
         }
 
         _tasks[task.Id] = task;
@@ -143,6 +185,29 @@ public sealed class TaskManager
 
         // An agent that ignores the cancellation must not keep the task open forever.
         task.Finish(TaskState.Cancelled, "cancelled", null);
+    }
+
+    private static string Shorten(List<string> items)
+    {
+        const int Limit = 8;
+        return items.Count switch
+        {
+            0 => "none advertised",
+            <= Limit => string.Join(", ", items),
+            _ => $"{string.Join(", ", items.Take(Limit))}, and {items.Count - Limit} more (gemini_status lists all of them)",
+        };
+    }
+
+    private void OnViolation(DelegatedTask task)
+    {
+        // The change already happened. Stopping the turn keeps the agent from making more.
+        Log.Warn($"{task.Id}: the agent went beyond the '{Settings.PermissionName(task.Permission)}' permission level. Cancelling the turn.");
+        _ = Task.Run(async () =>
+        {
+            await _client.CancelAsync(task.SessionId).ConfigureAwait(false);
+            await Task.WhenAny(task.Completion, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+            task.Finish(TaskState.Failed, "cancelled", null);
+        });
     }
 
     private static string Summarize(string prompt)
@@ -227,7 +292,11 @@ public sealed class TaskManager
             kind = known.Kind;
         }
 
-        bool allow = PermissionPolicy.Allows(task.Permission, kind);
+        // The agent explores with the shell, so a command that only reads is allowed at every level.
+        string? commandLine = toolCall.Obj("rawInput").Str("CommandLine") ?? toolCall.Obj("args").Str("CommandLine")
+            ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command");
+        bool allow = PermissionPolicy.Allows(task.Permission, kind)
+            || (kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine));
         task.RecordPermission(toolCallId, title, kind, allow);
         Log.Info($"{task.Id}: {(allow ? "allowed" : "denied")} [{kind}] {title}");
         return PermissionPolicy.SelectOption(options, allow);
@@ -254,6 +323,8 @@ public sealed class TaskManager
         public PermissionLevel? Permission { get; set; }
 
         public string? Model { get; set; }
+
+        public string? Thinking { get; set; }
 
         public DelegatedTask? Current { get; set; }
     }

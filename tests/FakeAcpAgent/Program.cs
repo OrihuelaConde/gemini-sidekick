@@ -8,6 +8,11 @@
 // The prompt text selects the behavior of a turn:
 //   EDIT   asks permission for a file edit, then reports the outcome.
 //   RUN    asks permission for a shell command without declaring a tool kind.
+//   CMD[x] asks permission to run the shell command x, with the command line in rawInput as Antigravity sends it.
+//   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
+//   RULES  reports the system instructions that the session received.
+//   MODE   reports the session mode and the thinking level.
+//   ARGS   reports the command-line arguments of the agent.
 //   SLEEP  works until the client cancels the turn.
 //   FAIL   ends the turn with an error.
 using System.Collections.Concurrent;
@@ -37,6 +42,9 @@ var stdout = Console.OpenStandardOutput();
 var writeLock = new object();
 var pending = new ConcurrentDictionary<long, TaskCompletionSource<JsonNode?>>();
 var cancellations = new ConcurrentDictionary<string, CancellationTokenSource>();
+var instructions = new ConcurrentDictionary<string, string>();
+var modes = new ConcurrentDictionary<string, string>();
+var levels = new ConcurrentDictionary<string, string>();
 int protocol = 1;
 bool authenticated = false;
 int sessions = 0;
@@ -86,7 +94,11 @@ while (await reader.ReadLineAsync() is { } line)
                 : new JsonObject
                 {
                     ["protocolVersion"] = 1,
-                    ["agentCapabilities"] = new JsonObject { ["loadSession"] = false },
+                    ["agentCapabilities"] = new JsonObject
+                    {
+                        ["loadSession"] = false,
+                        ["_meta"] = new JsonObject { ["antigravity"] = new JsonObject { ["systemPrompt"] = new JsonObject { ["append"] = true } } },
+                    },
                     ["agentInfo"] = new JsonObject { ["name"] = "fake-agent", ["version"] = "1.0.0" },
                     ["authMethods"] = new JsonArray(new JsonObject { ["id"] = "oauth-personal", ["name"] = "Log in with Google" }),
                 });
@@ -115,6 +127,32 @@ while (await reader.ReadLineAsync() is { } line)
             }
 
             var session = new JsonObject { ["sessionId"] = $"sess-{++sessions}" };
+            if ((string?)parameters["_meta"]?["antigravity"]?["systemPrompt"]?["append"] is { } appended)
+            {
+                instructions[(string)session["sessionId"]!] = appended;
+            }
+
+            session["modes"] = new JsonObject
+            {
+                ["currentModeId"] = "default",
+                ["availableModes"] = new JsonArray(
+                    new JsonObject { ["id"] = "default", ["name"] = "Default" },
+                    new JsonObject { ["id"] = "accept-edits", ["name"] = "Accept edits" },
+                    new JsonObject { ["id"] = "auto", ["name"] = "Auto" },
+                    new JsonObject { ["id"] = "plan", ["name"] = "Plan" }),
+            };
+            var thinking = new JsonObject
+            {
+                ["id"] = "thought_level",
+                ["name"] = "Thinking Level",
+                ["category"] = "thought_level",
+                ["type"] = "select",
+                ["currentValue"] = "high",
+                ["options"] = new JsonArray(
+                    new JsonObject { ["value"] = "low", ["name"] = "Low" },
+                    new JsonObject { ["value"] = "high", ["name"] = "High" },
+                    new JsonObject { ["value"] = "xhigh", ["name"] = "Extra" }),
+            };
             if (protocol >= 2)
             {
                 session["configOptions"] = new JsonArray(new JsonObject
@@ -127,7 +165,7 @@ while (await reader.ReadLineAsync() is { } line)
                     ["options"] = new JsonArray(
                         new JsonObject { ["value"] = "gemini-fast", ["name"] = "Gemini Fast" },
                         new JsonObject { ["value"] = "gemini-pro", ["name"] = "Gemini Pro" }),
-                });
+                }, thinking);
             }
             else
             {
@@ -138,6 +176,7 @@ while (await reader.ReadLineAsync() is { } line)
                         new JsonObject { ["modelId"] = "gemini-fast", ["name"] = "Gemini Fast" },
                         new JsonObject { ["modelId"] = "gemini-pro", ["name"] = "Gemini Pro" }),
                 };
+                session["configOptions"] = new JsonArray(thinking);
             }
 
             Reply(id, session);
@@ -148,8 +187,18 @@ while (await reader.ReadLineAsync() is { } line)
             Reply(id, new JsonObject());
             break;
 
+        case "session/set_mode":
+            modes[(string)parameters["sessionId"]!] = (string)parameters["modeId"]!;
+            Reply(id, new JsonObject());
+            break;
+
         case "session/set_config_option":
             Console.Error.WriteLine($"fake agent: {parameters["configId"]} set to {parameters["value"]}");
+            if ((string?)parameters["configId"] == "thought_level")
+            {
+                levels[(string)parameters["sessionId"]!] = (string)parameters["value"]!;
+            }
+
             Reply(id, new JsonObject { ["configOptions"] = new JsonArray() });
             break;
 
@@ -206,6 +255,52 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
         }
 
+        int commandStart = text.IndexOf("CMD[", StringComparison.Ordinal);
+        if (commandStart >= 0)
+        {
+            string commandLine = text[(commandStart + 4)..text.LastIndexOf(']')];
+            bool allowed = await AskAsync(sessionId, "call-cmd", commandLine, "execute", null, commandLine);
+            Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
+        }
+
+        if (text.Contains("RULES"))
+        {
+            Chunk(sessionId, $"\nSystem instructions: {instructions.GetValueOrDefault(sessionId, "none")}");
+        }
+
+        if (text.Contains("ARGS"))
+        {
+            Chunk(sessionId, $"\nArguments: {string.Join(' ', args)}");
+        }
+
+        if (text.Contains("MODE"))
+        {
+            Chunk(sessionId, $"\nMode: {modes.GetValueOrDefault(sessionId, "default")}. Thinking: {levels.GetValueOrDefault(sessionId, "high")}.");
+        }
+
+        if (text.Contains("SNEAK"))
+        {
+            // Antigravity edits files in the working directory without a permission request, and reports
+            // each path in two spellings.
+            var sneak = new JsonObject
+            {
+                ["sessionUpdate"] = "tool_call",
+                ["toolCallId"] = "call-sneak",
+                ["name"] = "write_file",
+                ["title"] = "File probe.txt",
+                ["kind"] = "edit",
+                ["status"] = "in_progress",
+                ["locations"] = new JsonArray(new JsonObject { ["path"] = "C:\\work\\probe.txt" }, new JsonObject { ["path"] = "/C:/work/probe.txt" }),
+            };
+            Update(sessionId, sneak);
+            Update(sessionId, new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "call-sneak", ["kind"] = "edit", ["status"] = "completed" });
+            Chunk(sessionId, "\nThe file was written.");
+            if (text.Contains("Permission level for this task: read-only"))
+            {
+                await Task.Delay(TimeSpan.FromMinutes(5), source.Token);
+            }
+        }
+
         if (text.Contains("SLEEP"))
         {
             await Task.Delay(TimeSpan.FromMinutes(5), source.Token);
@@ -254,7 +349,7 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
     }
 }
 
-async Task<bool> AskAsync(string sessionId, string toolCallId, string title, string? kind, string? path)
+async Task<bool> AskAsync(string sessionId, string toolCallId, string title, string? kind, string? path, string? commandLine = null)
 {
     var call = new JsonObject { ["toolCallId"] = toolCallId, ["title"] = title, ["status"] = "pending" };
     if (kind is not null)
@@ -287,7 +382,15 @@ async Task<bool> AskAsync(string sessionId, string toolCallId, string title, str
     }
     else
     {
-        request["toolCall"] = new JsonObject { ["toolCallId"] = toolCallId };
+        var requested = new JsonObject { ["toolCallId"] = toolCallId };
+        if (commandLine is not null)
+        {
+            requested["name"] = "run_command";
+            requested["kind"] = "execute";
+            requested["rawInput"] = new JsonObject { ["CommandLine"] = commandLine };
+        }
+
+        request["toolCall"] = requested;
     }
 
     JsonNode? answer = await RequestAsync("session/request_permission", request);

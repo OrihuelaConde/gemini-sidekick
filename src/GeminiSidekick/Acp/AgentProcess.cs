@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace GeminiSidekick.Acp;
 
@@ -147,6 +149,90 @@ public sealed class AgentProcess : IDisposable
         {
             return null;
         }
+    }
+
+    private static readonly HashSet<string> ReservedDataDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "antigravity", "antigravity-cli", "antigravity-browser-profile", "config", "tmp",
+    };
+
+    /// <summary>
+    /// Creates the agent data directory that the server manages, with a settings file that makes
+    /// Antigravity ask for permission before every edit and command.
+    /// </summary>
+    /// <param name="name">The name of the directory under <c>~/.gemini</c>.</param>
+    /// <returns>The path of the settings file, or <see langword="null"/> if the name isn't allowed or the file can't be written.</returns>
+    /// <remarks>
+    /// Antigravity reads <c>toolPermission</c> only from the settings file of its data directory. A
+    /// directory of the server's own keeps the setting away from the user's interactive sessions, while
+    /// the sign-in and the user's skills and rules, which live elsewhere, stay shared. The method keeps
+    /// the other keys of an existing file.
+    /// </remarks>
+    public static string? PrepareDataDirectory(string name)
+    {
+        // The directory must be the server's own: never one that Antigravity uses for the user, nor a path
+        // that leaves ~/.gemini.
+        if (!IsOwnDataDirectoryName(name))
+        {
+            return null;
+        }
+
+        // The agent finds its home directory through the environment, so do the same.
+        string? home = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
+        if (string.IsNullOrEmpty(home))
+        {
+            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        string directory = Path.Combine(home, ".gemini", name);
+        string path = Path.Combine(directory, "settings.json");
+        try
+        {
+            JsonObject settings = [];
+            if (File.Exists(path))
+            {
+                if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject existing)
+                {
+                    return null;
+                }
+
+                settings = existing;
+                if (settings.Str("toolPermission") == "strict")
+                {
+                    return path;
+                }
+            }
+
+            settings["toolPermission"] = "strict";
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(path, settings.ToJsonString() + Environment.NewLine);
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Tells whether a name is a plain folder name that Antigravity doesn't use for its own data.</summary>
+    /// <param name="name">The directory name to check.</param>
+    /// <returns><see langword="true"/> if the server can manage a directory with that name.</returns>
+    public static bool IsOwnDataDirectoryName(string name)
+    {
+        if (name.Length is 0 or > 64 || name[0] == '.' || name[^1] is '.' or ' ')
+        {
+            return false;
+        }
+
+        foreach (char c in name)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))
+            {
+                return false;
+            }
+        }
+
+        return !ReservedDataDirectoryNames.Contains(name);
     }
 
     /// <summary>Starts the agent process with redirected standard streams.</summary>

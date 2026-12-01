@@ -52,11 +52,15 @@ public static class ToolCatalog
                     "permission": {
                       "type": "string",
                       "enum": ["read-only", "accept-edits", "full-access"],
-                      "description": "What Gemini may do without asking. read-only: read, search, and fetch web pages. accept-edits: also create, edit, and delete files. full-access: also run shell commands. Defaults to {{defaultPermission}}. Pick the narrowest level that fits the task."
+                      "description": "What Gemini may do. read-only: read and search files, fetch web pages, and run commands that only read, such as ls, grep, and git diff. accept-edits: also create, edit, and delete files. full-access: also run any shell command. Defaults to {{defaultPermission}}. Pick the narrowest level that fits the task. The server denies what the level doesn't allow, and it stops the task and reports it if the agent changes something anyway."
                     },
                     "model": {
                       "type": "string",
                       "description": "The Gemini model to use, matched against the names that the agent offers (see gemini_status). Defaults to the agent's current model."
+                    },
+                    "thinking": {
+                      "type": "string",
+                      "description": "How much the model reasons before it answers, matched against the levels that the agent offers, such as low, medium, high, or xhigh. Defaults to the agent's current level. Use a higher level for hard problems and a lower one for simple, fast tasks."
                     },
                     "sessionId": {
                       "type": "string",

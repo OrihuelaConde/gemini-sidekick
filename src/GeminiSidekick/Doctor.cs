@@ -58,6 +58,9 @@ public static class Doctor
             Console.WriteLine("Starting the agent. The first start can take up to a minute.");
             await client.EnsureConnectedAsync(CancellationToken.None).ConfigureAwait(false);
             Console.WriteLine($"[ OK ] Connected to {client.AgentDescription} with ACP protocol version {client.ProtocolVersion}.");
+            Console.WriteLine(client.EnforcementSettingsPath is { } enforcement
+                ? $"[ OK ] The agent asks before every edit and command: {enforcement}"
+                : "[WARN] The agent runs with its own settings, so it may edit files without asking.");
 
             IEnumerable<string> methods = (client.InitializeResult.Arr("authMethods") ?? []).Select(m => m.Str("methodId") ?? m.Str("id") ?? "?");
             Console.WriteLine($"       Sign-in methods offered: {string.Join(", ", methods)}");
@@ -67,14 +70,14 @@ public static class Doctor
             JsonObject session;
             try
             {
-                session = await client.NewSessionAsync(sessionDirectory, CancellationToken.None).ConfigureAwait(false);
+                session = await client.NewSessionAsync(sessionDirectory, null, CancellationToken.None).ConfigureAwait(false);
             }
             catch (AuthenticationRequiredException ex)
             {
                 Console.WriteLine(ex.Message);
                 Console.WriteLine("Waiting up to 5 minutes for the sign-in to finish.");
                 await client.LoginAsync(TimeSpan.FromMinutes(5), CancellationToken.None).ConfigureAwait(false);
-                session = await client.NewSessionAsync(sessionDirectory, CancellationToken.None).ConfigureAwait(false);
+                session = await client.NewSessionAsync(sessionDirectory, null, CancellationToken.None).ConfigureAwait(false);
             }
 
             Console.WriteLine($"[ OK ] Created session {session.Str("sessionId")}.");
@@ -87,7 +90,7 @@ public static class Doctor
                 return 0;
             }
 
-            DelegatedTask task = await tasks.StartAsync(prompt, "Doctor test prompt", directory, null, PermissionLevel.ReadOnly, null, CancellationToken.None).ConfigureAwait(false);
+            DelegatedTask task = await tasks.StartAsync(prompt, "Doctor test prompt", directory, null, PermissionLevel.ReadOnly, null, null, CancellationToken.None).ConfigureAwait(false);
             Console.WriteLine($"Sent the prompt as {task.Id}. Waiting for Gemini.");
             await task.Completion.ConfigureAwait(false);
             Console.WriteLine();

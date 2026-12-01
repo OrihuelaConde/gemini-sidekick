@@ -20,7 +20,8 @@ Claude Code or Claude Desktop
 
 - Delegates whole tasks, such as reviews, investigations, and implementations, to Gemini. Antigravity runs each task as an autonomous agent with its own tools.
 - Waits for the result, or runs tasks in the background while Claude keeps working.
-- Limits what Gemini can do with three permission levels. The default level is read-only.
+- Limits what Gemini can do with three permission levels. The default level is read-only, and the server makes Antigravity ask before every edit and command.
+- Selects the model and its thinking level per task.
 - Keeps Gemini's context between tasks when Claude sends a follow-up to the same session.
 - Never reads or stores Google credentials. The Antigravity CLI performs the sign-in and keeps the tokens.
 - Ships as one native executable per platform: there's no .NET runtime to install.
@@ -45,6 +46,13 @@ To check which Mac you have, choose **Apple menu > About This Mac**. A **Chip** 
 Claude Desktop for Linux is a beta for Ubuntu and Debian.
 
 To verify a download, compare its SHA-256 hash with the one in `SHA256SUMS.txt`, on the [releases page](https://github.com/OrihuelaConde/gemini-sidekick/releases/latest).
+
+The executables aren't code-signed, so your system may warn you the first time that you run a downloaded file:
+
+- **Windows:** If Microsoft Defender SmartScreen shows "Windows protected your PC", click **More info**, and then click **Run anyway**.
+- **macOS:** If macOS says that it can't verify the developer of a downloaded executable, remove the quarantine attribute with `xattr -d com.apple.quarantine PATH_TO_EXECUTABLE`.
+
+The Claude Code plugin doesn't trigger these warnings, because Claude Code installs it with Git.
 
 [win-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.mcpb
 [win-x64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.zip
@@ -128,7 +136,7 @@ Ask Claude to delegate in plain language, for example "ask Gemini to review this
 
 | Tool | Purpose |
 |---|---|
-| `gemini_delegate` | Starts a task. Waits for the result by default, or returns immediately with `mode: "async"`. Accepts `task`, `cwd`, `permission`, `model`, `sessionId`, `mode`, and `timeoutSeconds`. |
+| `gemini_delegate` | Starts a task. Waits for the result by default, or returns immediately with `mode: "async"`. Accepts `task`, `cwd`, `permission`, `model`, `thinking`, `sessionId`, `mode`, and `timeoutSeconds`. |
 | `gemini_task_status` | Returns the state, tool activity, and output of a task. `waitSeconds` blocks until the task finishes. |
 | `gemini_task_cancel` | Stops a running task. |
 | `gemini_status` | Reports the agent installation, the models, the configuration, and every task of the session. |
@@ -139,15 +147,25 @@ A wait that times out doesn't cancel the task. The task keeps running, and `gemi
 
 ### Permission levels
 
-Antigravity asks for permission before it changes files or runs commands. Gemini Sidekick answers those requests according to the permission level of the task, and reports every denied operation in the task result.
+Every task has a permission level, which decides what Gemini may do on your computer:
 
 | Level | Reads, searches, web fetches | File edits | Shell commands |
 |---|---|---|---|
-| `read-only` (default) | Allowed | Denied | Denied |
-| `accept-edits` | Allowed | Allowed | Denied |
+| `read-only` (default) | Allowed | Denied | Read-only commands |
+| `accept-edits` | Allowed | Allowed | Read-only commands |
 | `full-access` | Allowed | Allowed | Allowed |
 
+Antigravity has no tool to list or search files, and uses the shell for both. Below `full-access`, the server therefore allows a fixed list of commands that only read: commands that list directories and print or search files, such as `ls`, `dir`, `cat`, `grep`, `rg`, `find`, `Get-ChildItem`, `Get-Content`, and `Select-String`, and `git status`, `diff`, `log`, `show`, `ls-files`, and `blame`. It denies every other command, and any command line with a redirection, a command substitution, a script block, or an option that writes a file or starts another program.
+
+Gemini Sidekick applies the level in three ways:
+
+1. **It makes Antigravity ask.** On its own, Antigravity edits files in the working directory without asking. The server therefore starts the agent with a data directory of its own, `~/.gemini/gemini-sidekick`, whose `settings.json` sets `toolPermission` to `strict`. With that setting, Antigravity asks for permission before every edit and command, and the server answers each request according to the level. Your sign-in, skills, and rules are shared with your other Antigravity sessions. Your interactive Antigravity settings aren't affected, and delegated tasks don't read them: a default model or permission rules in the `settings.json` of your Antigravity CLI don't apply to delegated tasks. Antigravity also keeps the conversations and logs of delegated tasks in that directory, which stays on disk if you remove Gemini Sidekick. Delete `~/.gemini/gemini-sidekick` to remove them.
+2. **It tells Gemini the level.** The task starts with instructions that state what the level allows, so Gemini describes a change that it can't make instead of stopping without a word.
+3. **It watches the task.** If the agent changes a file or runs a command that the level doesn't allow, and didn't ask first, the server stops the task and reports the operations in the result, marked as a warning.
+
 The server always answers with a one-time option, so a decision never outlives its request. The server allows an operation that it can't classify only at the `full-access` level.
+
+The first two measures depend on Antigravity's behavior, which Google can change. The level is a safeguard, not a sandbox. For work on files that you can't afford to lose, use version control, and review what Gemini changed.
 
 ## Configure
 
@@ -157,6 +175,7 @@ The server reads its configuration from environment variables. In Claude Desktop
 |---|---|---|
 | `GEMINI_SIDEKICK_AGY_PATH` | `agy` | Agent executable, as a name on `PATH` or a full path |
 | `GEMINI_SIDEKICK_AGY_ARGS` | `acp` | Arguments that start the agent in ACP mode |
+| `GEMINI_SIDEKICK_AGY_DATA_DIR` | `gemini-sidekick` | Agent data directory under `~/.gemini` where the server writes the settings that make Antigravity ask for permission. Must be a plain folder name that Antigravity doesn't use itself; if the server can't prepare the directory, it starts no task. `none` leaves Antigravity's own settings in use, which disables that safeguard. Custom `GEMINI_SIDEKICK_AGY_ARGS` also disable it unless you set this variable. |
 | `GEMINI_SIDEKICK_AUTH_METHOD` | `oauth-personal` | ACP sign-in method to request when the agent requires a sign-in |
 | `GEMINI_SIDEKICK_DEFAULT_PERMISSION` | `read-only` | Permission level for tasks that don't specify one |
 | `GEMINI_SIDEKICK_DEFAULT_MODEL` | Agent's current model | Model for tasks that don't specify one |

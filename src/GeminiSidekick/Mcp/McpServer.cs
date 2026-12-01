@@ -169,6 +169,7 @@ public sealed class McpServer
             arguments.Str("sessionId"),
             permission,
             arguments.Str("model"),
+            arguments.Str("thinking"),
             cancellationToken).ConfigureAwait(false);
 
         if (mode == "wait")
@@ -231,6 +232,9 @@ public sealed class McpServer
         var text = new StringBuilder();
         text.AppendLine($"Gemini Sidekick {Program.Version}");
         text.AppendLine($"Agent command: {_settings.AgentCommand} {string.Join(' ', _settings.AgentArguments)}");
+        text.AppendLine(_settings.AgentDataDirectory is { } dataDirectory
+            ? $"Permission enforcement: the agent asks before every edit and command (settings in ~/.gemini/{dataDirectory})"
+            : "Permission enforcement: off. The agent uses its own settings and may edit files without asking.");
 
         string? failure = null;
         try

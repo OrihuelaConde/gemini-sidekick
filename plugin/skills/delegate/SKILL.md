@@ -28,19 +28,22 @@ Pass the narrowest `permission` that fits the task:
 
 | Level | Gemini can | Use for |
 |---|---|---|
-| `read-only` | Read and search files, fetch web pages | Reviews, research, questions, plans |
-| `accept-edits` | Also create, edit, and delete files | Implementation without running commands |
-| `full-access` | Also run shell commands | Tasks that must build, test, or run tools |
+| `read-only` | Read and search files, fetch web pages, and run commands that only read, such as `ls`, `grep`, and `git diff` | Reviews, research, questions, plans |
+| `accept-edits` | Also create, edit, and delete files | Implementation without running builds or tests |
+| `full-access` | Also run any shell command | Tasks that must build, test, or run tools |
 
 Before you use `accept-edits` or `full-access`, confirm that the user asked for Gemini to change files or run commands.
+
+For a hard problem, pass a higher `thinking` level, such as `high`. For a quick lookup, pass `low`. `gemini_status` lists the models, and a result that rejects a level lists the available ones.
 
 ## Run and report
 
 1. Call `gemini_delegate`. Set `cwd` to the project directory when it differs from the server's working directory.
 2. If the result says the task is still running, call `gemini_task_status` with `waitSeconds` to wait for it. To work in parallel, start the task with `mode: "async"` and check on it later.
 3. If the result lists operations denied by the permission level, tell the user and offer to run the task again with a broader level. Don't broaden it without their consent.
-4. Treat Gemini's output as a colleague's report, not as ground truth. Verify claims that matter, and review any file changes before you build on them.
-5. To ask a follow-up that needs Gemini's earlier context, call `gemini_delegate` again with the `sessionId` from the result.
+4. If the result starts with a warning that Gemini went beyond the permission level, tell the user at once which files changed or which commands ran. The server stopped the task. Don't retry before the user has reviewed the changes.
+5. Treat Gemini's output as a colleague's report, not as ground truth. Verify claims that matter, and review any file changes before you build on them.
+6. To ask a follow-up that needs Gemini's earlier context, call `gemini_delegate` again with the `sessionId` from the result.
 
 If a call fails, run `gemini_status` and relay its diagnosis. If the Antigravity CLI isn't found, the user must install it from the [Antigravity quickstart](https://antigravity.google/docs/getting-started?tab=cli). A sign-in error means the user must complete the Google sign-in in the browser window that Antigravity opens, then retry.
 

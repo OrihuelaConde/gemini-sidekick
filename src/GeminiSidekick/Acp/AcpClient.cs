@@ -120,19 +120,70 @@ public sealed class AcpClient : IAsyncDisposable
     /// <param name="cancellationToken">A token that abandons the request.</param>
     /// <returns>The result of <c>session/new</c>, which contains <c>sessionId</c>.</returns>
     /// <exception cref="AuthenticationRequiredException">The agent needs an interactive sign-in that hasn't finished.</exception>
-    public async Task<JsonObject> NewSessionAsync(string workingDirectory, CancellationToken cancellationToken)
+    public async Task<JsonObject> NewSessionAsync(string workingDirectory, string? instructions, CancellationToken cancellationToken)
     {
         await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await SendNewSessionAsync(workingDirectory, cancellationToken).ConfigureAwait(false);
+            return await SendNewSessionAsync(workingDirectory, instructions, cancellationToken).ConfigureAwait(false);
         }
         catch (JsonRpcException ex) when (IsAuthenticationError(ex))
         {
             await LoginAsync(_settings.LoginWait, cancellationToken).ConfigureAwait(false);
-            return await SendNewSessionAsync(workingDirectory, cancellationToken).ConfigureAwait(false);
+            return await SendNewSessionAsync(workingDirectory, instructions, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Gets the settings file that makes the agent ask before every edit and command, or
+    /// <see langword="null"/> if the agent runs with its own settings.
+    /// </summary>
+    public string? EnforcementSettingsPath { get; private set; }
+
+    /// <summary>Gets a value indicating whether the agent accepts instructions appended to its system prompt.</summary>
+    /// <remarks>Antigravity advertises this extension under <c>_meta.antigravity</c> in its capabilities.</remarks>
+    public bool AcceptsInstructions =>
+        InitializeResult.Obj("agentCapabilities").Obj("_meta").Obj("antigravity").Obj("systemPrompt")?["append"] is JsonValue value
+        && value.TryGetValue(out bool supported) && supported;
+
+    /// <summary>Sets the reasoning effort of a session through the agent's thinking-level option.</summary>
+    /// <param name="sessionId">The session to configure.</param>
+    /// <param name="sessionInfo">The result of <c>session/new</c> for the session.</param>
+    /// <param name="level">A level identifier or display name, such as <c>low</c> or <c>high</c>.</param>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns>The selected value, or <see langword="null"/> if the agent has no such option or level.</returns>
+    public async Task<string?> SelectThinkingAsync(string sessionId, JsonObject sessionInfo, string level, CancellationToken cancellationToken)
+    {
+        JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
+        if (FindThinkingOption(sessionInfo) is not { } option)
+        {
+            return null;
+        }
+
+        string? value = Match(FlattenOptions(option.Arr("options")), level);
+        string? configId = option.Str("configId") ?? option.Str("id");
+        if (value is null || configId is null)
+        {
+            return null;
+        }
+
+        var parameters = new JsonObject { ["sessionId"] = sessionId, ["configId"] = configId, ["value"] = value };
+        if (ProtocolVersion >= 2)
+        {
+            parameters["type"] = "id";
+        }
+
+        await connection.RequestAsync("session/set_config_option", parameters, cancellationToken).ConfigureAwait(false);
+        return value;
+    }
+
+    /// <summary>Lists the thinking levels that a session offers.</summary>
+    /// <param name="sessionInfo">The result of <c>session/new</c> for the session.</param>
+    /// <returns>The level identifiers. The list is empty if the agent has no thinking-level option.</returns>
+    public static List<string> DescribeThinkingLevels(JsonObject sessionInfo) =>
+        FindThinkingOption(sessionInfo) is { } option
+            ? [.. FlattenOptions(option.Arr("options")).Where(o => o.Id is not null).Select(o => o.Id!)]
+            : [];
 
     /// <summary>Sends a prompt turn and waits for the agent to finish it.</summary>
     /// <param name="sessionId">The session that receives the prompt.</param>
@@ -393,7 +444,25 @@ public sealed class AcpClient : IAsyncDisposable
 
     private async Task StartAsync(CancellationToken cancellationToken)
     {
-        AgentProcess process = AgentProcess.Start(_settings.AgentCommand, _settings.AgentArguments);
+        List<string> arguments = [.. _settings.AgentArguments];
+        EnforcementSettingsPath = null;
+        if (_settings.AgentDataDirectory is { } dataDirectory)
+        {
+            EnforcementSettingsPath = AgentProcess.PrepareDataDirectory(dataDirectory);
+            if (EnforcementSettingsPath is null)
+            {
+                // Starting the agent anyway would run the task with the user's own agent settings, where no
+                // permission level can stop an edit.
+                throw new IOException(
+                    $"Could not prepare the agent data directory '{dataDirectory}' under ~/.gemini, so no task was started. "
+                    + "Use a plain folder name that Antigravity doesn't already use, and check that its settings.json holds a JSON object and that the folder is writable. "
+                    + "To run with Antigravity's own settings and without that safeguard, set GEMINI_SIDEKICK_AGY_DATA_DIR=none.");
+            }
+
+            arguments.AddRange(["--app-data-dir", dataDirectory]);
+        }
+
+        AgentProcess process = AgentProcess.Start(_settings.AgentCommand, arguments);
         var connection = new JsonRpcConnection(process.Output, process.Input, "acp")
         {
             NotificationHandler = OnNotification,
@@ -440,7 +509,7 @@ public sealed class AcpClient : IAsyncDisposable
         }
         catch (IOException)
         {
-            throw new IOException($"The agent process exited during startup. Check that '{process.ResolvedPath} {string.Join(' ', _settings.AgentArguments)}' works in a terminal. {DescribeStderr(process)}");
+            throw new IOException($"The agent process exited during startup. Check that '{process.ResolvedPath} {string.Join(' ', arguments)}' works in a terminal. {DescribeStderr(process)}");
         }
 
         InitializeResult = result as JsonObject ?? [];
@@ -498,10 +567,23 @@ public sealed class AcpClient : IAsyncDisposable
         }
     }
 
-    private async Task<JsonObject> SendNewSessionAsync(string workingDirectory, CancellationToken cancellationToken)
+    private static JsonNode? FindThinkingOption(JsonObject sessionInfo) =>
+        (sessionInfo.Arr("configOptions") ?? []).FirstOrDefault(option =>
+            option.Str("category") is "thought_level" or "thinking" or "reasoning"
+            || (option.Str("configId") ?? option.Str("id")) is "thought_level" or "thinking_level" or "reasoning_effort");
+
+    private async Task<JsonObject> SendNewSessionAsync(string workingDirectory, string? instructions, CancellationToken cancellationToken)
     {
         JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
         var parameters = new JsonObject { ["cwd"] = workingDirectory, ["mcpServers"] = new JsonArray() };
+        if (instructions is not null && AcceptsInstructions)
+        {
+            parameters["_meta"] = new JsonObject
+            {
+                ["antigravity"] = new JsonObject { ["systemPrompt"] = new JsonObject { ["append"] = instructions } },
+            };
+        }
+
         JsonNode? result = await connection.RequestAsync("session/new", parameters, cancellationToken).ConfigureAwait(false);
         if (result is not JsonObject session || session.Str("sessionId") is null)
         {

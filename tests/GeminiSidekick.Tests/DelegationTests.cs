@@ -26,7 +26,8 @@ public sealed class DelegationTests
 
         Assert.False(isError, text);
         Assert.Contains("COMPLETED", text);
-        Assert.Contains("Echo: Working directory for this task:", text);
+        Assert.Contains("Echo: Permission level for this task: read-only.", text);
+        Assert.Contains("Working directory for this task:", text);
         Assert.Contains("Say hello", text);
         if (agentArguments.StartsWith("--protocol 1"))
         {
@@ -94,7 +95,7 @@ public sealed class DelegationTests
         await mcp.CallAsync("gemini_task_cancel", new JsonObject { ["taskId"] = "task-1" });
         (string followUp, bool followUpError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "second turn", ["sessionId"] = "sess-1" });
         Assert.False(followUpError, followUp);
-        Assert.Contains("Echo: second turn", followUp);
+        Assert.Contains("second turn", followUp);
     }
 
     [Theory]
@@ -163,5 +164,168 @@ public sealed class DelegationTests
         (string badDirectory, bool directoryError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "x", ["cwd"] = Path.Combine(WorkingDirectory, "does-not-exist-42") });
         Assert.True(directoryError);
         Assert.Contains("doesn't exist", badDirectory);
+    }
+
+    [Fact]
+    public async Task StopsATaskThatEditsBeyondReadOnly()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "SNEAK", ["cwd"] = WorkingDirectory });
+
+        Assert.Contains("Task task-1: FAILED", text);
+        Assert.Contains("WARNING: Gemini went beyond the 'read-only' permission level", text);
+        Assert.Contains("- [edit] File probe.txt (C:/work/probe.txt)", text);
+        Assert.DoesNotContain("To send a follow-up", text);
+    }
+
+    [Fact]
+    public async Task AcceptsUnpromptedEditsAtAcceptEdits()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject
+        {
+            ["task"] = "SNEAK",
+            ["cwd"] = WorkingDirectory,
+            ["permission"] = "accept-edits",
+        });
+
+        Assert.False(isError, text);
+        Assert.Contains("Task task-1: COMPLETED", text);
+        Assert.DoesNotContain("WARNING", text);
+
+        // The agent reports the file in two spellings. The report lists it once.
+        Assert.Equal(1, text.Split("C:/work/probe.txt").Length - 1);
+    }
+
+    [Fact]
+    public async Task SendsThePermissionLevelAsSystemInstructions()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string readOnly, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "RULES", ["cwd"] = WorkingDirectory });
+        Assert.Contains("System instructions: Permission level for this task: read-only.", readOnly);
+
+        (string fullAccess, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "RULES", ["cwd"] = WorkingDirectory, ["permission"] = "full-access" });
+        Assert.DoesNotContain("System instructions: Permission level", fullAccess);
+        Assert.Contains("System instructions: Complete the task yourself in this turn", fullAccess);
+    }
+
+    [Theory]
+    [InlineData("--protocol 1")]
+    [InlineData("--protocol 2")]
+    public async Task SelectsTheThinkingLevel(string agentArguments)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(agentArguments);
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "MODE", ["cwd"] = WorkingDirectory, ["thinking"] = "Extra" });
+        Assert.Contains("Thinking: xhigh.", text);
+        Assert.Contains("| Thinking: xhigh", text);
+
+        (string unknown, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "MODE", ["cwd"] = WorkingDirectory, ["thinking"] = "maximum" });
+        Assert.Contains("Thinking level 'maximum' isn't available", unknown);
+        Assert.Contains("Available levels: low, high, xhigh.", unknown);
+    }
+
+    [Fact]
+    public async Task ManagesAnAgentDataDirectoryThatEnforcesPermissions()
+    {
+        string home = Directory.CreateTempSubdirectory("gemini-sidekick-home").FullName;
+        try
+        {
+            string settingsPath = Path.Combine(home, ".gemini", "sidekick-test", "settings.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+            File.WriteAllText(settingsPath, """{"theme":"dark"}""");
+
+            var environment = new Dictionary<string, string>
+            {
+                ["GEMINI_SIDEKICK_AGY_DATA_DIR"] = "sidekick-test",
+                ["HOME"] = home,
+                ["USERPROFILE"] = home,
+            };
+            await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", environment);
+            (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "ARGS", ["cwd"] = WorkingDirectory });
+
+            Assert.Contains("--app-data-dir sidekick-test", text);
+            JsonNode settings = JsonNode.Parse(File.ReadAllText(settingsPath))!;
+            Assert.Equal("strict", (string?)settings["toolPermission"]);
+            Assert.Equal("dark", (string?)settings["theme"]);
+        }
+        finally
+        {
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("antigravity-cli", null)]
+    [InlineData("Antigravity", null)]
+    [InlineData("../elsewhere", null)]
+    [InlineData("nested/dir", null)]
+    [InlineData("sidekick-test", "[1, 2]")]
+    public async Task StartsNoTaskWhenTheAgentDataDirectoryCannotBePrepared(string name, string? existingSettings)
+    {
+        string home = Directory.CreateTempSubdirectory("gemini-sidekick-home").FullName;
+        try
+        {
+            string userSettings = Path.Combine(home, ".gemini", "antigravity-cli", "settings.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(userSettings)!);
+            File.WriteAllText(userSettings, """{"theme":"dark"}""");
+            if (existingSettings is not null)
+            {
+                string path = Path.Combine(home, ".gemini", name, "settings.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, existingSettings);
+            }
+
+            var environment = new Dictionary<string, string>
+            {
+                ["GEMINI_SIDEKICK_AGY_DATA_DIR"] = name,
+                ["HOME"] = home,
+                ["USERPROFILE"] = home,
+            };
+            await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", environment);
+            (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "ARGS", ["cwd"] = WorkingDirectory });
+
+            Assert.True(isError);
+            Assert.Contains("Could not prepare the agent data directory", text);
+            Assert.Equal("""{"theme":"dark"}""", File.ReadAllText(userSettings));
+            Assert.False(Directory.Exists(Path.Combine(home, "elsewhere")));
+        }
+        finally
+        {
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("git status", true)]
+    [InlineData("git diff main...HEAD -- src", true)]
+    [InlineData("ls -la src && cat README.md", true)]
+    [InlineData("Get-ChildItem -Recurse | Select-String second", true)]
+    [InlineData("rg -n \"TODO\" src | head -20", true)]
+    [InlineData("find . -name *.cs", true)]
+    [InlineData("echo hello", true)]
+    [InlineData("echo hello > probe.txt", false)]
+    [InlineData("git commit -m x", false)]
+    [InlineData("git -c core.pager=evil status", false)]
+    [InlineData("git diff --output=patch.txt", false)]
+    [InlineData("find . -name *.tmp -delete", false)]
+    [InlineData("rg --pre ./evil pattern", false)]
+    [InlineData("ls; rm -rf src", false)]
+    [InlineData("cat README.md | sh", false)]
+    [InlineData("ls $(rm x)", false)]
+    [InlineData("Get-ChildItem | ForEach-Object { Remove-Item $_ }", false)]
+    [InlineData("./ls", false)]
+    [InlineData("Get-Content a.txt | Set-Content b.txt", false)]
+    [InlineData("Get-ChildItem | Remove-Item", false)]
+    [InlineData("git log --textconv", false)]
+    [InlineData("git status -uall", true)]
+    [InlineData("findstr /s /i \"second\" *", true)]
+    [InlineData("Select-String -Path * -Pattern \"second\"", true)]
+    [InlineData("npm test", false)]
+    [InlineData("ls & rm x", false)]
+    public async Task AllowsOnlyReadOnlyCommandsBelowFullAccess(string command, bool allowed)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"CMD[{command}]", ["cwd"] = WorkingDirectory });
+        Assert.Contains(allowed ? "The command ran." : "The command was rejected.", text);
     }
 }
