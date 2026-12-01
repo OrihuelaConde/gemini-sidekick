@@ -4,7 +4,7 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 
 ## [Unreleased]
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-01
 
 ### Added
 
