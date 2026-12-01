@@ -1,4 +1,11 @@
-# Gemini Sidekick
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-on-dark.svg">
+    <img src="assets/logo-on-light.svg" alt="" width="120">
+  </picture>
+  <br>
+  Gemini Sidekick
+</h1>
 
 Gemini Sidekick lets Claude delegate tasks to Google Gemini models. It is a local Model Context Protocol (MCP) server that acts as an Agent Client Protocol (ACP) client of the official Antigravity CLI (`agy acp`), and it uses the Google sign-in that the Antigravity CLI already has on your computer. It works in Claude Desktop and in Claude Code.
 

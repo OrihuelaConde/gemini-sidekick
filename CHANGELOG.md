@@ -14,3 +14,4 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - `doctor` command that checks the Antigravity installation and sign-in.
 - Native executables and Claude Desktop extensions (`.mcpb`) for Windows, macOS, and Linux, on x64 and arm64.
 - Claude Code plugin with the server for every system and the `delegate` and `review` skills.
+- The Gemini Sidekick icon in the README, the Claude Desktop extension, and the plugin's listing.

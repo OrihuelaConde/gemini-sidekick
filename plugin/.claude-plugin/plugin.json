@@ -10,6 +10,7 @@
   "homepage": "https://github.com/OrihuelaConde/gemini-sidekick",
   "repository": "https://github.com/OrihuelaConde/gemini-sidekick",
   "license": "MIT",
+  "icon": "./icon.png",
   "documentationUrl": "https://github.com/OrihuelaConde/gemini-sidekick#readme",
   "supportUrl": "https://github.com/OrihuelaConde/gemini-sidekick/issues",
   "privacyPolicyUrl": "https://github.com/OrihuelaConde/gemini-sidekick#privacy",
