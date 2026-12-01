@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "gemini": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/server/gemini-sidekick",
+      "args": []
+    }
+  }
+}
