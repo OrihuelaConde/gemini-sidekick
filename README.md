@@ -180,7 +180,7 @@ The same clause prohibits three things. Gemini Sidekick is built to stay clear o
 
 Keep your own usage inside those limits. Delegate tasks for the agent to carry out, and don't script the tools into a loop that uses Gemini as a text-generation backend for another agent.
 
-According to the terms, a violation can lead to a suspension of Antigravity access, with an appeal path, and doesn't affect the rest of the Google account. This section describes the project's design and isn't legal advice. Read the terms yourself, because they change: an earlier version prohibited this usage, and [analisis-viabilidad.md](analisis-viabilidad.md) (in Spanish) records that history.
+According to the terms, a violation can lead to a suspension of Antigravity access, with an appeal path, and doesn't affect the rest of the Google account. This section describes the project's design and isn't legal advice. Read the terms yourself, because they change.
 
 ## Privacy
 
