@@ -224,6 +224,25 @@ public sealed class DelegationTests
         Assert.Contains("WARNING: Gemini went beyond the 'accept-edits' permission level", text);
     }
 
+    [Fact]
+    public async Task LetsTheAgentWriteScratchFilesInTheTemporaryDirectory()
+    {
+        string cwd = Directory.CreateTempSubdirectory("gemini-sidekick-cwd").FullName;
+        try
+        {
+            string scratch = Path.Combine(Path.GetTempPath(), "gemini-sidekick-scratch.txt");
+            await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+            (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"SNEAKAT[{scratch}]", ["cwd"] = cwd, ["permission"] = "accept-edits" });
+            Assert.Contains("Task task-1: COMPLETED", text);
+            Assert.DoesNotContain("WARNING", text);
+            Assert.Contains("Files changed:", text);
+        }
+        finally
+        {
+            Directory.Delete(cwd, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("C:/Users/Ana/.gemini/gemini-sidekick/brain/plan.md", true)]
     [InlineData("/home/ana/.gemini/antigravity/notes.md", true)]

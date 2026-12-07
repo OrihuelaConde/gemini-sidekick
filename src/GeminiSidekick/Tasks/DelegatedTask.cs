@@ -464,7 +464,7 @@ public sealed partial class DelegatedTask
 
             if (State == TaskState.Running)
             {
-                text.AppendLine().AppendLine($"The task is still running. Call gemini_task_status with taskId \"{Id}\" to wait for the result, or gemini_task_cancel to stop it.");
+                text.AppendLine().AppendLine($"The task is still running in the background. Go on with other work or answer the user, and tell them that Gemini is working. When you need the result, call gemini_task_status with taskId \"{Id}\" and waitSeconds. To stop the task, call gemini_task_cancel.");
             }
             else if (State == TaskState.Completed)
             {
@@ -581,8 +581,8 @@ public sealed partial class DelegatedTask
         if (record.Status == "completed"
             && !record.Approved
             && PermissionPolicy.IsMutation(record.Kind)
-            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => !PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path))))
-            && !(record.Paths.Count > 0 && record.Paths.All(IsAgentPrivatePath)))
+            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => !PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path) && !IsScratchPath(path))))
+            && !(record.Paths.Count > 0 && record.Paths.All(path => IsAgentPrivatePath(path) || IsScratchPath(path))))
         {
             record.Violation = true;
         }
@@ -624,6 +624,20 @@ public sealed partial class DelegatedTask
         return !segments.Any(segment => segment is ".." or ".")
             && rest.Contains('/')
             && !normalized.EndsWith("/settings.json", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // A working directory inside the temporary directory holds the user's files, not the agent's scratch files.
+    private bool IsScratchPath(string path) => IsTemporaryPath(path) && !PermissionPolicy.IsInside(path, WorkingDirectory);
+
+    /// <summary>Determines whether a path is in the system's temporary directory, which the agent uses as scratch space without asking.</summary>
+    /// <param name="path">The path that the agent reported.</param>
+    /// <returns><see langword="true"/> if the path is inside the temporary directory and doesn't climb with <c>..</c>.</returns>
+    public static bool IsTemporaryPath(string path)
+    {
+        string temporary = Path.GetTempPath();
+        return !string.IsNullOrEmpty(temporary)
+            && !path.Replace('\\', '/').Split('/').Contains("..")
+            && PermissionPolicy.IsInside(NormalizePath(path), temporary);
     }
 
     private void RenderToolCalls(StringBuilder text)

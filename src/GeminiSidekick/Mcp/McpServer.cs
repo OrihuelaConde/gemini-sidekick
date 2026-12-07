@@ -72,6 +72,8 @@ public sealed class McpServer
                         "Gemini Sidekick delegates tasks to Google Gemini models through the Antigravity agent. " +
                         "Call gemini_delegate with a self-contained task and let the agent do the work with its own tools. " +
                         "Gemini doesn't see this conversation. Delegate whole units of work, not a stream of small prompts. " +
+                        "Run a delegation in the background, as you would a subagent, unless your next step needs its result: " +
+                        "from a background subagent that makes the call, or with mode \"async\" and gemini_task_status later. " +
                         "Start with the read-only permission level and widen it only when the task needs to change files or run commands. " +
                         "Review Gemini's output before relying on it.",
                 };

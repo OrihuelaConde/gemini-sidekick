@@ -30,9 +30,14 @@ public static class ToolCatalog
                 "text-completion endpoint, so don't call it in a loop to generate snippets or to answer questions " +
                 "that need no work in the project. The agent doesn't see this conversation, so the task text must " +
                 "contain every detail, path, and constraint it needs, and say what to report back. " +
-                "By default the call waits for the result. If the wait times out, the task keeps running and the " +
-                "result is available through gemini_task_status. The first call can take up to a minute while the " +
-                "agent starts.",
+                "Treat a delegation like a subagent that you start in the background: a task takes from half a " +
+                "minute to several minutes, and a call that waits blocks the conversation for that long. Unless " +
+                "your very next step needs the result, don't block on it. If you can start background subagents, " +
+                "start one that makes this call and reports the result, so that you are notified when it ends. " +
+                "Otherwise pass mode \"async\", keep working or answer the user, and collect the result with " +
+                "gemini_task_status when you need it. Use the default wait mode only when you can't continue " +
+                "without the result. If a wait times out, the task keeps running and the result is available " +
+                "through gemini_task_status. The first call can take up to a minute while the agent starts.",
                 $$"""
                 {
                   "type": "object",
@@ -69,7 +74,7 @@ public static class ToolCatalog
                     "mode": {
                       "type": "string",
                       "enum": ["wait", "async"],
-                      "description": "wait (default): block until Gemini finishes or timeoutSeconds elapses. async: return immediately with a taskId, so that other work can continue in parallel."
+                      "description": "async: return immediately with a taskId, so that the conversation and other work continue while Gemini works. Prefer it for anything that isn't a quick question. wait (default): block until Gemini finishes or timeoutSeconds elapses. Use it when the next step needs the result."
                     },
                     "timeoutSeconds": {
                       "type": "integer",
