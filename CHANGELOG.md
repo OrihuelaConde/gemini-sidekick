@@ -29,7 +29,7 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - `git --no-pager` and `git -P`, `git log --format=%h%n`, `rg --path-separator=/`, `sort -t/`, and the `-ea` alias of `Select-String` were denied.
 - At `accept-edits`, Gemini could edit files outside the working directory. The server now denies it, and stops a task that does it without asking.
 - Cancelling a task while the server resumed it after a denial could leave the new turn running. The server now resumes nothing after a cancellation and repeats the cancellation for up to 10 seconds. A task stopped for a violation isn't resumed either.
-- The token usage of a turn that reports only part of it, and of turns that end with a state update (ACP version 2), was left out.
+- The token usage of a turn that reports only part of it, and of turns that end with a state update (ACP version 2), was left out. The turn count counts only turns that report usage.
 - The server never writes the API key to its log, its results, or `doctor`'s output, and doesn't pass `GEMINI_SIDEKICK_API_KEY` to the agent.
 
 ## [0.1.0] - 2026-12-01

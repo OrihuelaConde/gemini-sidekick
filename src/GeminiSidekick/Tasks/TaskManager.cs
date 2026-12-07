@@ -332,13 +332,13 @@ public sealed class TaskManager
     private async Task RunAsync(DelegatedTask task, string text)
     {
         double inputTokens = 0, outputTokens = 0;
-        int turns = 0;
+        int usageTurns = 0;
 
         // The usage note goes in with the final state, because a waiting caller renders the task right away.
         void Finish(TaskState state, string? stopReason, string? error)
         {
             string? note = inputTokens > 0 || outputTokens > 0
-                ? $"Token usage: {inputTokens:0} input, {outputTokens:0} output{(turns > 1 ? $", in {turns} turns" : "")}."
+                ? $"Token usage: {inputTokens:0} input, {outputTokens:0} output{(usageTurns > 1 ? $", in {usageTurns} turns" : "")}."
                 : null;
             task.Finish(state, stopReason, error, note);
         }
@@ -348,7 +348,6 @@ public sealed class TaskManager
             while (true)
             {
                 task.BeginTurn();
-                turns++;
                 JsonObject outcome = await _client.PromptAsync(task.SessionId, text, CancellationToken.None).ConfigureAwait(false);
                 string stopReason = outcome.Str("stopReason") ?? "end_turn";
                 string? error = outcome["error"] is { } node ? node.Str("message") ?? node.ToJsonString() : null;
@@ -360,6 +359,7 @@ public sealed class TaskManager
                 };
                 if (outcome.Obj("usage") is { } usage)
                 {
+                    usageTurns++;
                     inputTokens += usage.Num("inputTokens") ?? 0;
                     outputTokens += usage.Num("outputTokens") ?? 0;
                 }
