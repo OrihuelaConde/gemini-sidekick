@@ -5,6 +5,7 @@
 //   --require-auth    Rejects session/new until the client signs in.
 //   --strict          Rejects an initialize request that offers a newer protocol version.
 //   --resumable       Offers session/resume, which accepts any identifier that starts with "sess-".
+//   --modern          Offers session/fork, session/close, additional directories, images, embedded files, and logout.
 //   --api-key         Requires a sign-in with the gemini-api-key method and the GEMINI_API_KEY environment variable.
 //
 // The prompt text selects the behavior of a turn:
@@ -21,6 +22,11 @@
 //   RULES  reports the system instructions that the session received.
 //   MODE   reports the session mode and the thinking level.
 //   ARGS   reports the command-line arguments of the agent.
+//   BLOCKS reports the images and resources of the prompt.
+//   DIRS   reports the additional directories of the session.
+//   HISTORY reports the earlier prompts of the session, which a fork inherits.
+//   DIFF[x] asks permission to edit the file x, and reports its content before and after.
+//   LONG   writes an answer of 70,000 characters.
 //   SLEEP  works until the client cancels the turn.
 //   FAIL   ends the turn with an error.
 using System.Collections.Concurrent;
@@ -32,6 +38,7 @@ bool requireAuth = false;
 bool strict = false;
 bool resumable = false;
 bool apiKeyOnly = false;
+bool modern = false;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -46,6 +53,10 @@ for (int i = 0; i < args.Length; i++)
             strict = true;
             break;
         case "--resumable":
+            resumable = true;
+            break;
+        case "--modern":
+            modern = true;
             resumable = true;
             break;
         case "--api-key":
@@ -64,6 +75,8 @@ var modes = new ConcurrentDictionary<string, string>();
 var levels = new ConcurrentDictionary<string, string>();
 var stubborn = new ConcurrentDictionary<string, string>();
 var directories = new ConcurrentDictionary<string, string>();
+var extraDirectories = new ConcurrentDictionary<string, string>();
+var histories = new ConcurrentDictionary<string, List<string>>();
 int attempts = 0;
 int protocol = 1;
 bool authenticated = false;
@@ -117,7 +130,10 @@ while (await reader.ReadLineAsync() is { } line)
                     ["agentCapabilities"] = new JsonObject
                     {
                         ["loadSession"] = false,
-                        ["sessionCapabilities"] = resumable ? new JsonObject { ["resume"] = new JsonObject() } : new JsonObject(),
+                        ["sessionCapabilities"] = modern
+                            ? new JsonObject { ["resume"] = new JsonObject(), ["fork"] = new JsonObject(), ["close"] = new JsonObject(), ["additionalDirectories"] = new JsonObject() }
+                            : resumable ? new JsonObject { ["resume"] = new JsonObject() } : new JsonObject(),
+                        ["promptCapabilities"] = new JsonObject { ["image"] = modern, ["audio"] = false, ["embeddedContext"] = modern },
                         ["_meta"] = new JsonObject { ["antigravity"] = new JsonObject { ["systemPrompt"] = new JsonObject { ["append"] = true } } },
                     },
                     ["agentInfo"] = new JsonObject { ["name"] = "fake-agent", ["version"] = "1.0.0" },
@@ -193,6 +209,25 @@ while (await reader.ReadLineAsync() is { } line)
 
             break;
 
+        case "session/fork" when modern:
+            string parent = (string?)parameters["sessionId"] ?? "";
+            string child = $"sess-{++sessions}";
+            histories[child] = [.. histories.GetValueOrDefault(parent, [])];
+            Console.Error.WriteLine($"fake agent: forked {parent} into {child}");
+            Reply(id, BuildSession(child, parameters));
+            break;
+
+        case "session/close" when modern:
+            Console.Error.WriteLine($"fake agent: closed {parameters["sessionId"]}");
+            Reply(id, new JsonObject());
+            break;
+
+        case "logout" when modern:
+            authenticated = false;
+            Console.Error.WriteLine("fake agent: signed out");
+            Reply(id, new JsonObject());
+            break;
+
         case "session/set_model":
             Console.Error.WriteLine($"fake agent: model set to {parameters["modelId"]}");
             Reply(id, new JsonObject());
@@ -246,6 +281,12 @@ JsonObject BuildSession(string sessionId, JsonObject parameters)
 {
     var session = new JsonObject { ["sessionId"] = sessionId };
     directories[sessionId] = (string?)parameters["cwd"] ?? Path.GetTempPath();
+    extraDirectories[sessionId] = string.Join(";", (parameters["additionalDirectories"] as JsonArray ?? []).Select(item => (string?)item));
+    if (modern)
+    {
+        session["_meta"] = new JsonObject { ["antigravity"] = new JsonObject { ["tier"] = new JsonObject { ["name"] = "Test Plan", ["id"] = "test-tier" } } };
+    }
+
     if ((string?)parameters["_meta"]?["antigravity"]?["systemPrompt"]?["append"] is { } appended)
     {
         instructions[(string)session["sessionId"]!] = appended;
@@ -303,7 +344,11 @@ JsonObject BuildSession(string sessionId, JsonObject parameters)
 async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
 {
     string sessionId = (string)parameters["sessionId"]!;
-    string text = string.Concat(((JsonArray)parameters["prompt"]!).Select(block => (string?)block!["text"]));
+    JsonArray promptBlocks = (JsonArray)parameters["prompt"]!;
+    string text = string.Concat(promptBlocks.Select(block => (string?)block!["text"]));
+    List<string> history = histories.GetOrAdd(sessionId, _ => []);
+    string earlier = string.Join(" | ", history.Select(entry => entry.Length > 40 ? entry[^40..] : entry));
+    history.Add(text);
     using var source = new CancellationTokenSource();
     cancellations[sessionId] = source;
     string stopReason = "end_turn";
@@ -391,6 +436,43 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
         {
             // Antigravity reports a failure of its service as a message, and ends the turn normally.
             Chunk(sessionId, "\n\u26a0 NOT_FOUND (code 404): Requested entity was not found.");
+        }
+
+        if (text.Contains("BLOCKS"))
+        {
+            foreach (JsonNode? block in promptBlocks)
+            {
+                if ((string?)block!["type"] == "image")
+                {
+                    Chunk(sessionId, $"\nImage: {block["mimeType"]}, {Convert.FromBase64String((string)block["data"]!).Length} bytes.");
+                }
+                else if ((string?)block["type"] == "resource")
+                {
+                    Chunk(sessionId, $"\nResource: {block["resource"]!["uri"]} = {block["resource"]!["text"]}");
+                }
+            }
+        }
+
+        if (text.Contains("DIRS"))
+        {
+            Chunk(sessionId, $"\nAdditional directories: {extraDirectories.GetValueOrDefault(sessionId, "")}.");
+        }
+
+        if (text.Contains("HISTORY"))
+        {
+            Chunk(sessionId, $"\nEarlier prompts: {history.Count - 1} [{earlier}].");
+        }
+
+        if (text.Contains("LONG"))
+        {
+            Chunk(sessionId, "\nSTART-OF-ANSWER " + new string('x', 70_000) + " END-OF-ANSWER");
+        }
+
+        if (Bracket(text, "DIFF[") is { } diffPath)
+        {
+            var content = new JsonArray(new JsonObject { ["type"] = "diff", ["path"] = diffPath, ["oldText"] = "one\ntwo\nthree\n", ["newText"] = "one\n2\nthree\nfour\n" });
+            bool allowed = await AskAsync(sessionId, "call-diff", $"Edit {Path.GetFileName(diffPath)}", "edit", diffPath, null, content);
+            Chunk(sessionId, allowed ? "\nThe edit was applied." : "\nThe edit was rejected.");
         }
 
         if (text.Contains("RULES"))
@@ -481,9 +563,14 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
     }
 }
 
-async Task<bool> AskAsync(string sessionId, string toolCallId, string title, string? kind, string? path, string? commandLine = null)
+async Task<bool> AskAsync(string sessionId, string toolCallId, string title, string? kind, string? path, string? commandLine = null, JsonArray? content = null)
 {
     var call = new JsonObject { ["toolCallId"] = toolCallId, ["title"] = title, ["status"] = "pending" };
+    if (content is not null)
+    {
+        call["content"] = content;
+    }
+
     if (kind is not null)
     {
         call["kind"] = kind;

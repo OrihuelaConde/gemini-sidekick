@@ -554,9 +554,40 @@ public static partial class PermissionPolicy
     }
 
     private static CommandVerdict? OutsidePath(string value, bool switches, string workingDirectory) =>
-        value is not ("/" or "\\") && LooksLikeOutsideCandidate(value, switches) && !IsInside(value, workingDirectory)
+        value is not ("/" or "\\") && LooksLikeOutsideCandidate(value, switches) && !IsInside(value, workingDirectory) && !IsInsideAdditional(value)
             ? CommandVerdict.Rejected($"the path '{value}' is outside the working directory, and only the full-access level reads there", outside: true)
             : null;
+
+    // The directories that the task can read besides its working directory, for the check that runs on this thread.
+    [ThreadStatic]
+    private static IReadOnlyList<string>? t_additionalDirectories;
+
+    // Only an absolute path can name a place in an additional directory: a relative one starts from the
+    // working directory.
+    private static bool IsInsideAdditional(string value)
+    {
+        string text = value.Trim().Replace('\\', '/');
+        bool absolute = text.StartsWith('/') || (text.Length >= 2 && char.IsAsciiLetter(text[0]) && text[1] == ':');
+        return absolute && t_additionalDirectories is { } directories && directories.Any(directory => IsInside(value, directory));
+    }
+
+    /// <summary>Checks whether a shell command line only reads, and only inside the directories of a task.</summary>
+    /// <param name="commandLine">The command line that the agent wants to run.</param>
+    /// <param name="workingDirectory">The working directory of the task.</param>
+    /// <param name="additionalDirectories">More directories that the task can read, which a command names with absolute paths.</param>
+    /// <returns>The verdict, with the reason for a rejection.</returns>
+    public static CommandVerdict CheckCommand(string? commandLine, string? workingDirectory, IReadOnlyList<string> additionalDirectories)
+    {
+        t_additionalDirectories = additionalDirectories.Count == 0 ? null : additionalDirectories;
+        try
+        {
+            return CheckCommand(commandLine, workingDirectory);
+        }
+        finally
+        {
+            t_additionalDirectories = null;
+        }
+    }
 
     private static bool LooksLikeOutsideCandidate(string value, bool switches)
     {

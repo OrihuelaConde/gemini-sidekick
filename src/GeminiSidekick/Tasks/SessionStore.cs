@@ -8,7 +8,23 @@ namespace GeminiSidekick.Tasks;
 /// <param name="Permission">The permission level of the last task in the session.</param>
 /// <param name="Model">The model selected for the session, if the server selected one.</param>
 /// <param name="Thinking">The thinking level selected for the session, if the server selected one.</param>
-public sealed record StoredSession(string Id, string WorkingDirectory, PermissionLevel Permission, string? Model, string? Thinking);
+public sealed record StoredSession(string Id, string WorkingDirectory, PermissionLevel Permission, string? Model, string? Thinking)
+{
+    /// <summary>Gets the title of the first task of the session, which tells the sessions apart in a list.</summary>
+    public string? Title { get; init; }
+
+    /// <summary>Gets the time of the last task of the session, in UTC.</summary>
+    public DateTime? LastUsed { get; init; }
+
+    /// <summary>Gets the number of tasks that ran in the session.</summary>
+    public int Tasks { get; init; }
+
+    /// <summary>Gets the directories that the session can read besides its working directory.</summary>
+    public IReadOnlyList<string> AdditionalDirectories { get; init; } = [];
+
+    /// <summary>Gets the session that this one was forked from, if any.</summary>
+    public string? ForkedFrom { get; init; }
+}
 
 /// <summary>Keeps the list of the sessions that the server started, so that a follow-up can resume one after a restart.</summary>
 /// <remarks>
@@ -55,6 +71,22 @@ public sealed class SessionStore
             return [.. (Read(repair: false) ?? []).Take(count)];
         }
     }
+
+    /// <summary>Lists the most recent sessions, with the ones of a directory first.</summary>
+    /// <param name="count">The most sessions to return.</param>
+    /// <param name="directory">The directory whose sessions go first.</param>
+    /// <returns>The sessions of the directory, most recent first, and then the others.</returns>
+    public IReadOnlyList<StoredSession> Recent(int count, string directory)
+    {
+        lock (_gate)
+        {
+            List<StoredSession> sessions = Read(repair: false) ?? [];
+            return [.. sessions.Where(session => SameDirectory(session.WorkingDirectory, directory)).Concat(sessions.Where(session => !SameDirectory(session.WorkingDirectory, directory))).Take(count)];
+        }
+    }
+
+    private static bool SameDirectory(string a, string b) =>
+        PermissionPolicy.IsInside(a, b) && PermissionPolicy.IsInside(b, a);
 
     /// <summary>Records a session, or updates it, as the most recent one.</summary>
     /// <param name="session">The session.</param>
@@ -152,7 +184,14 @@ public sealed class SessionStore
                 if (node.Str("id") is { Length: > 0 } id && node.Str("cwd") is { Length: > 0 } cwd)
                 {
                     Settings.TryParsePermission(node.Str("permission"), out PermissionLevel permission);
-                    sessions.Add(new StoredSession(id, cwd, permission, node.Str("model"), node.Str("thinking")));
+                    sessions.Add(new StoredSession(id, cwd, permission, node.Str("model"), node.Str("thinking"))
+                    {
+                        Title = node.Str("title"),
+                        LastUsed = DateTime.TryParse(node.Str("lastUsed"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out DateTime used) ? used : null,
+                        Tasks = (int)(node.Num("tasks") ?? 0),
+                        AdditionalDirectories = [.. (node.Arr("directories") ?? []).Select(item => item is JsonValue value && value.TryGetValue(out string? text) ? text : null).OfType<string>()],
+                        ForkedFrom = node.Str("forkedFrom"),
+                    });
                 }
             }
 
@@ -222,6 +261,37 @@ public sealed class SessionStore
             if (session.Thinking is not null)
             {
                 node["thinking"] = session.Thinking;
+            }
+
+            if (session.Title is not null)
+            {
+                node["title"] = session.Title;
+            }
+
+            if (session.LastUsed is { } used)
+            {
+                node["lastUsed"] = used.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            if (session.Tasks > 0)
+            {
+                node["tasks"] = session.Tasks;
+            }
+
+            if (session.AdditionalDirectories.Count > 0)
+            {
+                var directories = new JsonArray();
+                foreach (string directory in session.AdditionalDirectories)
+                {
+                    directories.Add((JsonNode)directory);
+                }
+
+                node["directories"] = directories;
+            }
+
+            if (session.ForkedFrom is not null)
+            {
+                node["forkedFrom"] = session.ForkedFrom;
             }
 
             list.Add((JsonNode)node);

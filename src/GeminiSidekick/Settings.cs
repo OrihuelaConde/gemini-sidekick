@@ -72,6 +72,25 @@ public sealed class Settings
     /// <summary>Gets the model for tasks that don't specify one, or <see langword="null"/> to keep the agent's default.</summary>
     public string? DefaultModel { get; private init; }
 
+    /// <summary>Gets the thinking level for new sessions that don't specify one, or <see langword="null"/> to keep the agent's default.</summary>
+    public string? DefaultThinking { get; private init; }
+
+    /// <summary>
+    /// Gets a value indicating whether a background task asks the user before the server denies an operation
+    /// that the permission level doesn't allow.
+    /// </summary>
+    /// <remarks>
+    /// The question travels as an MCP elicitation of the task. A client that can't show it cancels the task,
+    /// so the setting is off unless the user turns it on for a client that can.
+    /// </remarks>
+    public bool AskUser { get; private init; }
+
+    /// <summary>Gets the time that a task waits for the user's answer before the server denies the operation.</summary>
+    public TimeSpan AskUserWait { get; private init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Gets the time after which the server asks the agent to release a session that no task uses.</summary>
+    public TimeSpan SessionIdle { get; private init; } = TimeSpan.FromMinutes(30);
+
     /// <summary>Gets the time to wait for the agent process to answer <c>initialize</c>.</summary>
     public TimeSpan StartTimeout { get; private init; } = TimeSpan.FromSeconds(120);
 
@@ -116,6 +135,10 @@ public sealed class Settings
                 : DefaultStateDirectory(),
             DefaultPermission = TryParsePermission(Read("GEMINI_SIDEKICK_DEFAULT_PERMISSION"), out PermissionLevel level) ? level : defaults.DefaultPermission,
             DefaultModel = Read("GEMINI_SIDEKICK_DEFAULT_MODEL"),
+            DefaultThinking = Read("GEMINI_SIDEKICK_DEFAULT_THINKING"),
+            AskUser = Read("GEMINI_SIDEKICK_ASK_USER")?.ToLowerInvariant() is "1" or "true" or "on" or "yes",
+            AskUserWait = ReadSeconds("GEMINI_SIDEKICK_ASK_USER_WAIT") ?? defaults.AskUserWait,
+            SessionIdle = ReadSeconds("GEMINI_SIDEKICK_SESSION_IDLE") ?? defaults.SessionIdle,
             StartTimeout = ReadSeconds("GEMINI_SIDEKICK_START_TIMEOUT") ?? defaults.StartTimeout,
             LoginWait = ReadSeconds("GEMINI_SIDEKICK_LOGIN_WAIT") ?? defaults.LoginWait,
             DefaultWait = ReadSeconds("GEMINI_SIDEKICK_DEFAULT_WAIT") ?? defaults.DefaultWait,

@@ -11,7 +11,7 @@ public sealed class AuthenticationRequiredException(string message) : Exception(
 /// <param name="sessionId">The session that asks for permission.</param>
 /// <param name="request">The request parameters.</param>
 /// <returns>The <c>optionId</c> to select, or <see langword="null"/> to answer that the request is cancelled.</returns>
-public delegate string? PermissionHandler(string sessionId, JsonObject request);
+public delegate Task<string?> PermissionHandler(string sessionId, JsonObject request);
 
 /// <summary>
 /// Implements the client side of the Agent Client Protocol (ACP) against an agent that runs as a child process.
@@ -106,6 +106,13 @@ public sealed partial class AcpClient : IAsyncDisposable
                 await StartAsync(cancellationToken).ConfigureAwait(false);
             }
         }
+        catch
+        {
+            // A start that fails halfway, for example on a timeout or a rejected sign-in, must not leave the
+            // agent process running until the server exits.
+            await ShutdownAsync().ConfigureAwait(false);
+            throw;
+        }
         finally
         {
             _startLock.Release();
@@ -114,65 +121,167 @@ public sealed partial class AcpClient : IAsyncDisposable
 
     /// <summary>Creates a session rooted at a working directory, signing in first if the agent requires it.</summary>
     /// <param name="workingDirectory">The absolute path of the directory that the agent works in.</param>
+    /// <param name="instructions">Text to append to the agent's system instructions, if the agent accepts it.</param>
+    /// <param name="additionalDirectories">More directories that the session can reach. Ignored by an agent that doesn't take them.</param>
     /// <param name="cancellationToken">A token that abandons the request.</param>
     /// <returns>The result of <c>session/new</c>, which contains <c>sessionId</c>.</returns>
     /// <exception cref="AuthenticationRequiredException">The agent needs an interactive sign-in that hasn't finished.</exception>
-    public async Task<JsonObject> NewSessionAsync(string workingDirectory, string? instructions, CancellationToken cancellationToken)
+    public async Task<JsonObject> NewSessionAsync(string workingDirectory, string? instructions, IReadOnlyList<string> additionalDirectories, CancellationToken cancellationToken)
     {
         await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await SendNewSessionAsync(workingDirectory, instructions, cancellationToken).ConfigureAwait(false);
+            return await SendNewSessionAsync(workingDirectory, instructions, additionalDirectories, cancellationToken).ConfigureAwait(false);
         }
         catch (JsonRpcException ex) when (IsAuthenticationError(ex))
         {
             await LoginAsync(_settings.LoginWait, cancellationToken).ConfigureAwait(false);
-            return await SendNewSessionAsync(workingDirectory, instructions, cancellationToken).ConfigureAwait(false);
+            return await SendNewSessionAsync(workingDirectory, instructions, additionalDirectories, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>Creates a session without ever starting a sign-in, to learn what the agent offers.</summary>
+    /// <param name="workingDirectory">The absolute path of the directory of the session.</param>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns>The result of <c>session/new</c>.</returns>
+    /// <exception cref="JsonRpcException">The agent rejects the request, for example because nobody is signed in.</exception>
+    public async Task<JsonObject> ProbeSessionAsync(string workingDirectory, CancellationToken cancellationToken)
+    {
+        await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+        return await SendNewSessionAsync(workingDirectory, null, [], cancellationToken).ConfigureAwait(false);
+    }
+
+    private JsonObject? AgentCapabilities => InitializeResult.Obj("agentCapabilities") ?? InitializeResult.Obj("capabilities");
+
+    private bool HasSessionCapability(string name) =>
+        AgentCapabilities is { } capabilities && (capabilities.Obj("sessionCapabilities") ?? capabilities.Obj("session"))?[name] is JsonObject;
+
+    private bool HasPromptCapability(string name) =>
+        AgentCapabilities is { } capabilities && (capabilities.Obj("promptCapabilities") ?? capabilities.Obj("prompt"))?[name] is JsonValue value
+        && value.TryGetValue(out bool supported) && supported;
 
     /// <summary>Gets a value indicating whether the agent can resume a session that an earlier agent process created.</summary>
     /// <remarks>
     /// The server uses <c>session/resume</c> only. Antigravity also offers <c>session/load</c>, which replays the
     /// whole conversation and answers as if it succeeded for a session that doesn't exist.
     /// </remarks>
-    public bool CanResumeSessions =>
-        (InitializeResult.Obj("agentCapabilities") ?? InitializeResult.Obj("capabilities")) is { } capabilities
-        && (capabilities.Obj("sessionCapabilities") ?? capabilities.Obj("session"))?["resume"] is JsonObject;
+    public bool CanResumeSessions => HasSessionCapability("resume");
+
+    /// <summary>Gets a value indicating whether the agent can branch a new session from an existing one.</summary>
+    public bool CanForkSessions => HasSessionCapability("fork");
+
+    /// <summary>Gets a value indicating whether the agent can release a session that the client no longer uses.</summary>
+    public bool CanCloseSessions => HasSessionCapability("close");
+
+    /// <summary>Gets a value indicating whether a session can reach directories besides its working directory.</summary>
+    public bool AcceptsAdditionalDirectories => HasSessionCapability("additionalDirectories");
+
+    /// <summary>Gets a value indicating whether a prompt can carry images.</summary>
+    public bool AcceptsImages => HasPromptCapability("image");
+
+    /// <summary>Gets a value indicating whether a prompt can carry the content of files.</summary>
+    public bool AcceptsEmbeddedContext => HasPromptCapability("embeddedContext");
 
     /// <summary>Resumes a session that an earlier agent process created, signing in first if the agent requires it.</summary>
     /// <param name="sessionId">The session to resume.</param>
     /// <param name="workingDirectory">The working directory of the session.</param>
+    /// <param name="additionalDirectories">More directories that the session can reach.</param>
     /// <param name="cancellationToken">A token that abandons the request.</param>
     /// <returns>The result of <c>session/resume</c>, with the same members as the result of <c>session/new</c>.</returns>
     /// <exception cref="NotSupportedException">The agent can't resume sessions.</exception>
     /// <exception cref="JsonRpcException">The agent doesn't know the session.</exception>
-    public async Task<JsonObject> ResumeSessionAsync(string sessionId, string workingDirectory, CancellationToken cancellationToken)
+    public Task<JsonObject> ResumeSessionAsync(string sessionId, string workingDirectory, IReadOnlyList<string> additionalDirectories, CancellationToken cancellationToken) =>
+        SendSessionRequestAsync("session/resume", () => CanResumeSessions, sessionId, workingDirectory, additionalDirectories, cancellationToken);
+
+    /// <summary>Branches a new session from an existing one. The new session keeps the conversation so far.</summary>
+    /// <param name="sessionId">The session to branch from.</param>
+    /// <param name="workingDirectory">The working directory of the session.</param>
+    /// <param name="additionalDirectories">More directories that the session can reach.</param>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns>The result of <c>session/fork</c>, with the <c>sessionId</c> of the new session.</returns>
+    /// <exception cref="NotSupportedException">The agent can't fork sessions.</exception>
+    public async Task<JsonObject> ForkSessionAsync(string sessionId, string workingDirectory, IReadOnlyList<string> additionalDirectories, CancellationToken cancellationToken)
+    {
+        JsonObject forked = await SendSessionRequestAsync("session/fork", () => CanForkSessions, sessionId, workingDirectory, additionalDirectories, cancellationToken).ConfigureAwait(false);
+        return forked.Str("sessionId") is { } id && id != sessionId
+            ? forked
+            : throw new InvalidDataException("The agent answered 'session/fork' without a new sessionId.");
+    }
+
+    private async Task<JsonObject> SendSessionRequestAsync(string method, Func<bool> supported, string sessionId, string workingDirectory, IReadOnlyList<string> additionalDirectories, CancellationToken cancellationToken)
     {
         await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-        if (!CanResumeSessions)
+        if (!supported())
         {
-            throw new NotSupportedException("The agent can't resume sessions.");
+            throw new NotSupportedException($"The agent doesn't offer '{method}'.");
         }
 
         try
         {
-            return await SendResumeAsync().ConfigureAwait(false);
+            return await SendAsync().ConfigureAwait(false);
         }
         catch (JsonRpcException ex) when (IsAuthenticationError(ex))
         {
             await LoginAsync(_settings.LoginWait, cancellationToken).ConfigureAwait(false);
-            return await SendResumeAsync().ConfigureAwait(false);
+            return await SendAsync().ConfigureAwait(false);
         }
 
-        async Task<JsonObject> SendResumeAsync()
+        async Task<JsonObject> SendAsync()
         {
             JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
             var parameters = new JsonObject { ["sessionId"] = sessionId, ["cwd"] = workingDirectory, ["mcpServers"] = new JsonArray() };
-            JsonObject session = await connection.RequestAsync("session/resume", parameters, cancellationToken).ConfigureAwait(false) as JsonObject ?? [];
+            AddDirectories(parameters, additionalDirectories);
+            JsonObject session = await connection.RequestAsync(method, parameters, cancellationToken).ConfigureAwait(false) as JsonObject ?? [];
             session["sessionId"] ??= sessionId;
             return session;
         }
+    }
+
+    private void AddDirectories(JsonObject parameters, IReadOnlyList<string> additionalDirectories)
+    {
+        if (additionalDirectories.Count > 0 && AcceptsAdditionalDirectories)
+        {
+            var list = new JsonArray();
+            foreach (string directory in additionalDirectories)
+            {
+                list.Add((JsonNode)directory);
+            }
+
+            parameters["additionalDirectories"] = list;
+        }
+    }
+
+    /// <summary>Asks the agent to release a session. The session stays resumable.</summary>
+    /// <param name="sessionId">The session to close.</param>
+    /// <returns><see langword="true"/> if the agent closed the session.</returns>
+    public async Task<bool> CloseSessionAsync(string sessionId)
+    {
+        if (!CanCloseSessions || _connection is not { } connection)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await connection.RequestAsync("session/close", new JsonObject { ["sessionId"] = sessionId }, timeout.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonRpcException or IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            Log.Info($"The agent didn't close session {sessionId}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>Signs the user out of the agent.</summary>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns>A task that completes when the agent has dropped its credentials.</returns>
+    public async Task LogoutAsync(CancellationToken cancellationToken)
+    {
+        await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+        JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
+        await connection.RequestAsync(ProtocolVersion >= 2 ? "auth/logout" : "logout", new JsonObject(), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -234,7 +343,15 @@ public sealed partial class AcpClient : IAsyncDisposable
     /// An object with the <c>stopReason</c> of the turn and, when the agent reports them, the <c>error</c> that ended it
     /// and the token <c>usage</c>.
     /// </returns>
-    public async Task<JsonObject> PromptAsync(string sessionId, string text, CancellationToken cancellationToken)
+    public Task<JsonObject> PromptAsync(string sessionId, string text, CancellationToken cancellationToken) =>
+        PromptAsync(sessionId, new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }), cancellationToken);
+
+    /// <summary>Sends a prompt turn made of content blocks and waits for the agent to finish it.</summary>
+    /// <param name="sessionId">The session that receives the prompt.</param>
+    /// <param name="blocks">The ACP content blocks of the prompt: text, images, and resources.</param>
+    /// <param name="cancellationToken">A token that abandons the wait. It doesn't cancel the turn on the agent.</param>
+    /// <returns>The outcome of the turn.</returns>
+    public async Task<JsonObject> PromptAsync(string sessionId, JsonArray blocks, CancellationToken cancellationToken)
     {
         JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
         var idle = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -242,11 +359,7 @@ public sealed partial class AcpClient : IAsyncDisposable
 
         try
         {
-            var parameters = new JsonObject
-            {
-                ["sessionId"] = sessionId,
-                ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
-            };
+            var parameters = new JsonObject { ["sessionId"] = sessionId, ["prompt"] = blocks };
 
             JsonNode? result = await connection.RequestAsync("session/prompt", parameters, cancellationToken).ConfigureAwait(false);
             if (result.Str("stopReason") is { } stopReason)
@@ -382,6 +495,11 @@ public sealed partial class AcpClient : IAsyncDisposable
             result.Add(id == currentId ? label + " [current]" : label);
         }
     }
+
+    /// <summary>Reads the name of the user's plan from the result of a session request.</summary>
+    /// <param name="sessionInfo">The result of <c>session/new</c> for the session.</param>
+    /// <returns>The name, such as <c>Google AI Pro</c>, or <see langword="null"/> if the agent doesn't report one.</returns>
+    public static string? DescribeTier(JsonObject sessionInfo) => sessionInfo.Obj("_meta").Obj("antigravity").Obj("tier").Str("name");
 
     /// <summary>Starts or resumes the agent's sign-in and waits a bounded time for it to finish.</summary>
     /// <param name="wait">The longest time to wait for the sign-in.</param>
@@ -654,10 +772,11 @@ public sealed partial class AcpClient : IAsyncDisposable
             option.Str("category") is "thought_level" or "thinking" or "reasoning"
             || (option.Str("configId") ?? option.Str("id")) is "thought_level" or "thinking_level" or "reasoning_effort");
 
-    private async Task<JsonObject> SendNewSessionAsync(string workingDirectory, string? instructions, CancellationToken cancellationToken)
+    private async Task<JsonObject> SendNewSessionAsync(string workingDirectory, string? instructions, IReadOnlyList<string> additionalDirectories, CancellationToken cancellationToken)
     {
         JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
         var parameters = new JsonObject { ["cwd"] = workingDirectory, ["mcpServers"] = new JsonArray() };
+        AddDirectories(parameters, additionalDirectories);
         if (instructions is not null && AcceptsInstructions)
         {
             parameters["_meta"] = new JsonObject
@@ -738,15 +857,16 @@ public sealed partial class AcpClient : IAsyncDisposable
         }
     }
 
-    private Task<JsonNode?> OnRequestAsync(string method, JsonNode? parameters, CancellationToken cancellationToken)
+    private async Task<JsonNode?> OnRequestAsync(string method, JsonNode? parameters, CancellationToken cancellationToken)
     {
         if (method == "session/request_permission" && parameters is JsonObject request && request.Str("sessionId") is { } sessionId)
         {
-            string? optionId = PermissionHandler?.Invoke(sessionId, request);
+            // The answer can take a while when the server asks the user.
+            string? optionId = PermissionHandler is { } handler ? await handler(sessionId, request).ConfigureAwait(false) : null;
             JsonObject outcome = optionId is null
                 ? new JsonObject { ["outcome"] = "cancelled" }
                 : new JsonObject { ["outcome"] = "selected", ["optionId"] = optionId };
-            return Task.FromResult<JsonNode?>(new JsonObject { ["outcome"] = outcome });
+            return new JsonObject { ["outcome"] = outcome };
         }
 
         // The client advertises no file system, terminal, or elicitation capability, so any other request is unexpected.

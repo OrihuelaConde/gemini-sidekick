@@ -132,7 +132,12 @@ public sealed class McpServer
                 return new JsonObject
                 {
                     ["protocolVersion"] = requested is not null && SupportedVersions.Contains(requested) ? requested : SupportedVersions[0],
-                    ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = false } },
+                    ["capabilities"] = new JsonObject
+                    {
+                        ["tools"] = new JsonObject { ["listChanged"] = false },
+                        ["resources"] = new JsonObject { ["listChanged"] = false, ["subscribe"] = false },
+                        ["prompts"] = new JsonObject { ["listChanged"] = false },
+                    },
                     ["serverInfo"] = ServerInfo(),
                     ["instructions"] = Instructions,
                 };
@@ -144,6 +149,8 @@ public sealed class McpServer
                     ["capabilities"] = new JsonObject
                     {
                         ["tools"] = new JsonObject(),
+                        ["resources"] = new JsonObject(),
+                        ["prompts"] = new JsonObject(),
                         ["extensions"] = new JsonObject { [TasksExtension] = new JsonObject() },
                     },
                     ["instructions"] = Instructions,
@@ -162,9 +169,18 @@ public sealed class McpServer
                 return DescribeMcpTask(FindMcpTask(parameters), "complete");
 
             case "tasks/update":
-                // The server never asks for input, so there is nothing to apply.
-                FindMcpTask(parameters);
+            {
+                // The answers to the questions of the task. A key that the task doesn't wait for has no effect.
+                DelegatedTask task = FindMcpTask(parameters).Task;
+                foreach ((string key, JsonNode? response) in parameters.Obj("inputResponses") ?? [])
+                {
+                    // Only an accepted form whose choice is "allow" allows the operation.
+                    JsonNode? result = response.Obj("result") ?? response;
+                    task.AnswerUser(key, result.Str("action") == "accept" && result.Obj("content").Str("decision") == "allow");
+                }
+
                 return new JsonObject();
+            }
 
             case "tasks/cancel":
             {
@@ -193,18 +209,116 @@ public sealed class McpServer
             }
 
             case "resources/list":
-                return new JsonObject { ["resources"] = new JsonArray() };
+                return new JsonObject { ["resources"] = ListResources() };
 
             case "resources/templates/list":
-                return new JsonObject { ["resourceTemplates"] = new JsonArray() };
+                return new JsonObject
+                {
+                    ["resourceTemplates"] = new JsonArray(new JsonObject
+                    {
+                        ["uriTemplate"] = "gemini-sidekick://tasks/{taskId}/{part}",
+                        ["name"] = "task-part",
+                        ["title"] = "Part of a Gemini task",
+                        ["description"] = "A part of a delegated task that its report leaves out or shortens. part is output (everything that Gemini wrote), tools (every tool call), or diff (the file changes that Gemini reported).",
+                        ["mimeType"] = "text/plain",
+                    }),
+                };
+
+            case "resources/read":
+                return ReadResource(parameters.Str("uri"));
 
             case "prompts/list":
-                return new JsonObject { ["prompts"] = new JsonArray() };
+                return new JsonObject { ["prompts"] = PromptCatalog.List() };
+
+            case "prompts/get":
+                return PromptCatalog.Get(parameters);
 
             default:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {method}");
         }
     }
+
+    private const int ResourceNotFound = -32002;
+    private const string ResourcePrefix = "gemini-sidekick://tasks/";
+
+    // The most recent tasks, so that the list stays short in a long session. Older ones remain readable by address.
+    private JsonArray ListResources()
+    {
+        var list = new JsonArray();
+        foreach (DelegatedTask task in _tasks.Tasks.Reverse().Take(20))
+        {
+            string title = Secrets.Redact(task.Title);
+            Add("output", $"Output of {task.Id}", $"Everything that Gemini wrote in the task \"{title}\", without the limit of the report.");
+            Add("tools", $"Tool calls of {task.Id}", $"Every tool call of the task \"{title}\": commands, files, and denials.");
+            if (task.HasDiff)
+            {
+                Add("diff", $"Changes of {task.Id}", $"The file changes that Gemini reported in the task \"{title}\", as unified diffs.");
+            }
+
+            void Add(string part, string name, string description) => list.Add((JsonNode)new JsonObject
+            {
+                ["uri"] = task.ResourceUri(part),
+                ["name"] = $"{task.Id}-{part}",
+                ["title"] = name,
+                ["description"] = description,
+                ["mimeType"] = "text/plain",
+            });
+        }
+
+        return list;
+    }
+
+    private JsonObject ReadResource(string? uri)
+    {
+        string[] parts = uri is not null && uri.StartsWith(ResourcePrefix, StringComparison.Ordinal) ? uri[ResourcePrefix.Length..].Split('/') : [];
+        if (parts.Length != 2 || _tasks.Find(OwnTaskId(parts[0])) is not { } task || parts[1] is not ("output" or "tools" or "diff"))
+        {
+            throw new JsonRpcException(ResourceNotFound, "Resource not found", new JsonObject { ["uri"] = uri });
+        }
+
+        string text = parts[1] switch
+        {
+            "output" => task.FullOutput() is { Length: > 0 } output ? output : "Gemini wrote no output in this task.",
+            "tools" => task.ToolLog(),
+            _ => task.Diff(),
+        };
+        return new JsonObject
+        {
+            ["contents"] = new JsonArray(new JsonObject { ["uri"] = uri, ["mimeType"] = "text/plain", ["text"] = Secrets.Redact(text) }),
+        };
+    }
+
+    private static IReadOnlyList<string>? StringList(JsonObject arguments, string name)
+    {
+        if (arguments[name] is null)
+        {
+            return null;
+        }
+
+        // A model sometimes sends one value where the schema asks for a list.
+        if (arguments[name] is JsonValue single && single.TryGetValue(out string? only))
+        {
+            return string.IsNullOrWhiteSpace(only) ? [] : [only];
+        }
+
+        if (arguments[name] is not JsonArray array)
+        {
+            throw new TaskRequestException($"The '{name}' argument must be a list of strings.");
+        }
+
+        List<string> result = [];
+        foreach (JsonNode? item in array)
+        {
+            result.Add(item is JsonValue value && value.TryGetValue(out string? text) && !string.IsNullOrWhiteSpace(text)
+                ? text
+                : throw new TaskRequestException($"The '{name}' argument must be a list of strings."));
+        }
+
+        return result;
+    }
+
+    private static bool Flag(JsonObject arguments, string name) =>
+        arguments[name] is JsonValue value && ((value.TryGetValue(out bool flag) && flag) || (value.TryGetValue(out string? text) && text.Equals("true", StringComparison.OrdinalIgnoreCase)));
 
     // Accepts the identifier of an MCP task where the tools expect the task's own, such as task-1.
     private string OwnTaskId(string id) => id.EndsWith("-" + _instance, StringComparison.Ordinal) ? id[..^(_instance.Length + 1)] : id;
@@ -225,14 +339,16 @@ public sealed class McpServer
     {
         DelegatedTask task = entry.Task;
         string report = task.Render(out TaskState state);
+        List<(string Key, string Message)> questions = state == TaskState.Running ? task.PendingQuestions() : [];
         var description = new JsonObject
         {
             ["resultType"] = resultType,
             ["taskId"] = entry.Id,
-            ["status"] = state switch { TaskState.Running => "working", TaskState.Cancelled => "cancelled", _ => "completed" },
+            ["status"] = state switch { TaskState.Running => questions.Count > 0 ? "input_required" : "working", TaskState.Cancelled => "cancelled", _ => "completed" },
             ["statusMessage"] = state switch
             {
-                TaskState.Running => Secrets.Redact(task.Activity),
+                TaskState.Running when questions.Count > 0 => "Waiting for your answer about an operation that the permission level doesn't allow",
+                TaskState.Running => Secrets.Redact(task.Progress),
                 TaskState.Cancelled => $"The task was cancelled. To read what Gemini wrote before that, call gemini_task_status with taskId \"{task.Id}\".",
                 TaskState.Failed => "Failed",
                 _ => "Done",
@@ -244,6 +360,42 @@ public sealed class McpServer
             // Short tasks end promptly, and long ones don't fill the log with status requests.
             ["pollIntervalMs"] = DateTime.UtcNow - task.Started < TimeSpan.FromSeconds(30) ? 2000 : 10000,
         };
+
+        if (questions.Count > 0)
+        {
+            var requests = new JsonObject();
+            foreach ((string key, string message) in questions)
+            {
+                requests[key] = new JsonObject
+                {
+                    ["method"] = "elicitation/create",
+                    ["params"] = new JsonObject
+                    {
+                        ["mode"] = "form",
+                        ["message"] = Secrets.Redact(message),
+                        ["requestedSchema"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = new JsonObject
+                            {
+                                ["decision"] = new JsonObject
+                                {
+                                    ["type"] = "string",
+                                    ["title"] = "Decision",
+                                    ["oneOf"] = new JsonArray(
+                                        new JsonObject { ["const"] = "allow", ["title"] = "Allow this once" },
+                                        new JsonObject { ["const"] = "deny", ["title"] = "Deny" }),
+                                    ["default"] = "deny",
+                                },
+                            },
+                            ["required"] = new JsonArray((JsonNode)"decision"),
+                        },
+                    },
+                };
+            }
+
+            description["inputRequests"] = requests;
+        }
 
         // The answer that creates the task is only a handle. The result goes in the answers to tasks/get.
         if (state is TaskState.Completed or TaskState.Failed && resultType == "complete")
@@ -273,7 +425,14 @@ public sealed class McpServer
                     double wait = Math.Clamp(arguments.Num("waitSeconds") ?? 0, 0, 3600);
                     await WaitAsync(task, TimeSpan.FromSeconds(wait), progressToken, cancellationToken).ConfigureAwait(false);
                     string report = task.Render(out TaskState state);
-                    return TextResult(report, state == TaskState.Failed);
+                    return (arguments.Str("part") ?? "report") switch
+                    {
+                        "report" => TextResult(report, state == TaskState.Failed),
+                        "output" => TextResult(task.FullOutput() is { Length: > 0 } output ? output : "Gemini wrote no output in this task."),
+                        "tools" => TextResult(task.ToolLog()),
+                        "diff" => TextResult(task.Diff()),
+                        { } other => throw new TaskRequestException($"Unknown part '{other}'. Use report, output, tools, or diff."),
+                    };
                 }
 
                 case ToolCatalog.TaskCancel:
@@ -319,15 +478,25 @@ public sealed class McpServer
             throw new TaskRequestException($"Unknown mode '{mode}'. Use wait or async.");
         }
 
-        DelegatedTask task = await _tasks.StartAsync(
-            prompt,
-            arguments.Str("title"),
-            arguments.Str("cwd"),
-            arguments.Str("sessionId"),
-            permission,
-            arguments.Str("model"),
-            arguments.Str("thinking"),
-            cancellationToken).ConfigureAwait(false);
+        var request = new TaskRequest(prompt)
+        {
+            Title = arguments.Str("title"),
+            WorkingDirectory = arguments.Str("cwd"),
+            SessionId = arguments.Str("sessionId"),
+            Fork = Flag(arguments, "fork"),
+            Permission = permission,
+            Model = arguments.Str("model"),
+            Thinking = arguments.Str("thinking"),
+            Images = StringList(arguments, "images") ?? [],
+            Files = StringList(arguments, "files") ?? [],
+            AdditionalDirectories = StringList(arguments, "additionalDirectories"),
+            AllowCommands = StringList(arguments, "allowCommands"),
+            Worktree = Flag(arguments, "worktree"),
+
+            // Only an MCP task can carry a question to the user, and only where the user turned that on.
+            AskUser = _settings.AskUser && tasks && mode == "async",
+        };
+        DelegatedTask task = await _tasks.StartAsync(request, cancellationToken).ConfigureAwait(false);
 
         if (mode == "async" && tasks)
         {
@@ -423,12 +592,29 @@ public sealed class McpServer
             text.AppendLine(_client.CanResumeSessions
                 ? $"Sessions: resumable after a restart{(_settings.StateDirectory is null ? ", but the list of sessions isn't kept, because GEMINI_SIDEKICK_STATE_DIR is 'none'" : "")}"
                 : "Sessions: the agent can't resume them, so they end when the server or the agent restarts");
-            text.AppendLine("The sign-in state is checked when a task starts.");
+            string? refused = await _tasks.ProbeAsync(cancellationToken).ConfigureAwait(false);
+            text.AppendLine(refused switch
+            {
+                null when _tasks.KnownModels.Count > 0 => $"Sign-in: OK{(_tasks.KnownTier is { } tier ? $" (plan: {tier})" : "")}",
+                null => "The sign-in state is checked when a task starts.",
+                "not signed in" => "Sign-in: NOT SIGNED IN. The first task opens the browser for the Google sign-in.",
+                _ => $"Sign-in: not checked ({refused})",
+            });
         }
 
         text.AppendLine($"Default permission: {Settings.PermissionName(_settings.DefaultPermission)}");
         text.AppendLine($"Default model: {_settings.DefaultModel ?? "the agent's current model"}");
+        text.AppendLine($"Default thinking level: {_settings.DefaultThinking ?? "the agent's current level"}");
         text.AppendLine($"Models: {(_tasks.KnownModels.Count == 0 ? "unknown until the first task starts" : string.Join(", ", _tasks.KnownModels))}");
+        if (_tasks.KnownModels.Any(model => model.Contains("orchestrator", StringComparison.OrdinalIgnoreCase)))
+        {
+            text.AppendLine("Note: the Orchestrator models hand work to subagents, whose permission requests don't reach this server. Prefer the plain Gemini models.");
+        }
+
+        if (_tasks.KnownModels.Any(model => model.StartsWith("claude", StringComparison.OrdinalIgnoreCase)))
+        {
+            text.AppendLine("Note: the Claude models in this list run inside Antigravity and use its quota. Delegate to a Gemini model to get an independent view.");
+        }
         if (_tasks.KnownThinkingLevels.Count > 0)
         {
             text.AppendLine($"Thinking levels: {string.Join(", ", _tasks.KnownThinkingLevels)}");
@@ -444,16 +630,29 @@ public sealed class McpServer
             text.AppendLine($"- {task.Id} [{task.State.ToString().ToLowerInvariant()}] {task.Title} (session {task.SessionId}){activity}");
         }
 
-        IReadOnlyList<StoredSession> sessions = _client.CanResumeSessions || failure is not null ? _tasks.RecentSessions(5) : [];
+        IReadOnlyList<StoredSession> sessions = _client.CanResumeSessions || failure is not null ? _tasks.RecentSessions(8) : [];
         if (sessions.Count > 0)
         {
             text.AppendLine().AppendLine("Recent sessions, which a follow-up can continue with sessionId:");
             foreach (StoredSession session in sessions)
             {
-                text.AppendLine($"- {session.Id} in {session.WorkingDirectory} ({Settings.PermissionName(session.Permission)})");
+                string title = session.Title is null ? "" : $" \"{session.Title}\"";
+                string used = session.LastUsed is { } time ? $", last used {Ago(DateTime.UtcNow - time)}" : "";
+                string count = session.Tasks > 0 ? $", {session.Tasks} {(session.Tasks == 1 ? "task" : "tasks")}" : "";
+                string model = session.Model is null ? "" : $", {session.Model}";
+                string fork = session.ForkedFrom is null ? "" : $", forked from {session.ForkedFrom}";
+                text.AppendLine($"- {session.Id}{title} in {session.WorkingDirectory} ({Settings.PermissionName(session.Permission)}{model}{count}{used}{fork})");
             }
         }
 
         return text.ToString().TrimEnd();
     }
+
+    private static string Ago(TimeSpan time) => time switch
+    {
+        { TotalMinutes: < 1 } => "just now",
+        { TotalHours: < 1 } => $"{(int)time.TotalMinutes} min ago",
+        { TotalDays: < 1 } => $"{(int)time.TotalHours} h ago",
+        _ => $"{(int)time.TotalDays} d ago",
+    };
 }

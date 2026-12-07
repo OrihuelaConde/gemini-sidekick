@@ -74,6 +74,34 @@ public static class ToolCatalog
                       "type": "string",
                       "description": "The session of an earlier task, to send a follow-up that keeps Gemini's conversation context. Works after a restart of the server too, for sessions that this server started. Omit it to start a new conversation."
                     },
+                    "fork": {
+                      "type": "boolean",
+                      "description": "With sessionId: run the task in a new session that branches from that one, instead of continuing it. Gemini keeps everything it learned there, and the original session stays as it was, so you can explore two approaches from the same starting point, in parallel. The result names the new sessionId. The agent sends the earlier conversation to the model again, so fork after an investigation worth keeping, not after a short exchange."
+                    },
+                    "images": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "Paths of up to {{Tasks.Attachments.MaxImages}} images (PNG, JPEG, WebP, or GIF, up to 4 MB each) to show Gemini with the task: a screenshot, a mockup, a diagram. The server reads the files, so they don't use your context. Below full-access, they must be inside cwd or additionalDirectories."
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "Paths of up to {{Tasks.Attachments.MaxFiles}} text files (up to 256 KB each) whose content goes with the task, such as a diff, a log, or a spec, so that Gemini has them without a tool call. Use it for the few files the task is about. Gemini reads the rest itself. Below full-access, they must be inside cwd or additionalDirectories."
+                    },
+                    "additionalDirectories": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "Absolute paths of other folders that Gemini may read, but not change, in a new session below full-access: a sibling repository, a shared library, the docs. Use it instead of full-access when the task only needs to look at them. What Gemini reads there goes to Google, so name only folders that the task needs. Drives, the home folder, and Antigravity's own folder are refused. A follow-up keeps the folders of its session."
+                    },
+                    "allowCommands": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "At accept-edits only: exact command lines that Gemini may run to check its work, such as \"dotnet test\" or \"npm run lint\", so that it can build and test what it edits without full-access. Each runs only exactly as written, alone, from cwd. A command that runs the project's code runs whatever Gemini wrote, so pass only commands that the user approved for this. A follow-up keeps them, and an empty list removes them."
+                    },
+                    "worktree": {
+                      "type": "boolean",
+                      "description": "Only when the user asks for it: in a new session at accept-edits or full-access, Gemini works in a new git worktree and branch made from the last commit, so its edits don't touch the user's checkout. The result says where the worktree is and how to take or discard the changes. Uncommitted changes aren't in the worktree."
+                    },
                     "mode": {
                       "type": "string",
                       "enum": ["wait", "async"],
@@ -95,12 +123,18 @@ public static class ToolCatalog
                 TaskStatus,
                 "Check a Gemini task",
                 "Returns the state of a delegated task: its progress, tool activity, and Gemini's output. " +
-                "Set waitSeconds to block until the task finishes instead of polling.",
+                "Set waitSeconds to block until the task finishes instead of polling. Set part to read one part in full: " +
+                "everything Gemini wrote, every tool call, or the file changes. The same parts are MCP resources.",
                 """
                 {
                   "type": "object",
                   "properties": {
                     "taskId": { "type": "string", "description": "The identifier that gemini_delegate returned." },
+                    "part": {
+                      "type": "string",
+                      "enum": ["report", "output", "tools", "diff"],
+                      "description": "What to return. report (default): the state and the output, shortened if it is very long. output: everything that Gemini wrote. tools: every tool call, with commands, files, and denials. diff: the file changes that Gemini reported, as unified diffs. Ask for the other parts only when you need them."
+                    },
                     "waitSeconds": {
                       "type": "integer",
                       "minimum": 0,

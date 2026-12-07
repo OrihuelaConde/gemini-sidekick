@@ -117,7 +117,7 @@ public sealed class McpHarness : IAsyncDisposable
     /// <summary>Calls a tool and returns its text and error flag.</summary>
     public async Task<(string Text, bool IsError)> CallAsync(string tool, JsonObject arguments)
     {
-        JsonNode result = await RequestAsync("tools/call", new JsonObject { ["name"] = tool, ["arguments"] = arguments });
+        JsonNode result = await RequestAsync("tools/call", new JsonObject { ["name"] = tool, ["arguments"] = arguments.DeepClone() });
         return ((string)result["content"]![0]!["text"]!, (bool)result["isError"]!);
     }
 

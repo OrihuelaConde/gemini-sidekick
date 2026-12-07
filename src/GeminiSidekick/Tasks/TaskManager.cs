@@ -47,30 +47,25 @@ public sealed class TaskManager
     /// <summary>Lists the most recent sessions that a follow-up can continue, also after a restart.</summary>
     /// <param name="count">The most sessions to return.</param>
     /// <returns>The sessions, most recent first.</returns>
-    public IReadOnlyList<StoredSession> RecentSessions(int count) => _store.Recent(count);
+    public IReadOnlyList<StoredSession> RecentSessions(int count) => _store.Recent(count, Environment.CurrentDirectory);
 
-    /// <summary>Starts a task in a new session or as a follow-up turn of an existing session.</summary>
-    /// <param name="prompt">The task description to send to the agent.</param>
-    /// <param name="title">A short label for the task, or <see langword="null"/> to derive one from the prompt.</param>
-    /// <param name="workingDirectory">The directory for a new session. Ignored for follow-ups.</param>
-    /// <param name="sessionId">The session to continue, or <see langword="null"/> to create a session.</param>
-    /// <param name="permission">The permission level, or <see langword="null"/> to use the session's or the default one.</param>
-    /// <param name="model">The model to select, or <see langword="null"/> to keep the current one.</param>
-    /// <param name="thinking">The thinking level to select, or <see langword="null"/> to keep the current one.</param>
+    /// <summary>Starts a task in a new session, as a follow-up turn of a session, or in a fork of a session.</summary>
+    /// <param name="request">The task.</param>
     /// <param name="cancellationToken">A token that abandons the start before the prompt is sent.</param>
     /// <returns>The running task.</returns>
-    /// <exception cref="TaskRequestException">The arguments don't describe a valid task.</exception>
-    public async Task<DelegatedTask> StartAsync(string prompt, string? title, string? workingDirectory, string? sessionId, PermissionLevel? permission, string? model, string? thinking, CancellationToken cancellationToken)
+    /// <exception cref="TaskRequestException">The request doesn't describe a valid task.</exception>
+    public async Task<DelegatedTask> StartAsync(TaskRequest request, CancellationToken cancellationToken)
     {
-        if (sessionId is null)
+        _ = Task.Run(CloseIdleSessionsAsync, CancellationToken.None);
+        if (request.SessionId is null)
         {
-            return await StartCoreAsync(prompt, title, workingDirectory, null, permission, model, thinking, cancellationToken).ConfigureAwait(false);
+            return await StartCoreAsync(request, cancellationToken).ConfigureAwait(false);
         }
 
         await _followUpGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await StartCoreAsync(prompt, title, workingDirectory, sessionId, permission, model, thinking, cancellationToken).ConfigureAwait(false);
+            return await StartCoreAsync(request, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -78,18 +73,29 @@ public sealed class TaskManager
         }
     }
 
-    private async Task<DelegatedTask> StartCoreAsync(string prompt, string? title, string? workingDirectory, string? sessionId, PermissionLevel? permission, string? model, string? thinking, CancellationToken cancellationToken)
+    private async Task<DelegatedTask> StartCoreAsync(TaskRequest request, CancellationToken cancellationToken)
     {
         Session session;
         List<string> notes = [];
-        string text = prompt;
-        model ??= sessionId is null ? _settings.DefaultModel : null;
+        string text = request.Prompt;
+        string? model = request.Model;
+        string? thinking = request.Thinking;
 
-        if (sessionId is not null)
+        // What the session used before, selected again without a remark if the agent no longer offers it.
+        bool quietModel = false, quietThinking = false;
+
+        if (request.SessionId is { } sessionId)
         {
+            if (request.Worktree)
+            {
+                throw new TaskRequestException("worktree applies to a new session. Omit sessionId, or omit worktree to continue the session where it is.");
+            }
+
+            bool resumed = false;
             if (!_sessions.TryGetValue(sessionId, out session!))
             {
-                session = await ResumeAsync(sessionId, permission is not null, notes, cancellationToken).ConfigureAwait(false);
+                session = await ResumeAsync(sessionId, request.Permission is not null, notes, cancellationToken).ConfigureAwait(false);
+                resumed = true;
             }
 
             if (session.Current is { State: TaskState.Running } running)
@@ -107,19 +113,65 @@ public sealed class TaskManager
                     throw new TaskRequestException($"Session '{sessionId}' is still stopping its previous task. Try again in a few seconds, or omit sessionId to start a new conversation.");
                 }
             }
+
+            if (request.Fork)
+            {
+                session = await ForkAsync(session, request, notes, cancellationToken).ConfigureAwait(false);
+                resumed = true;
+            }
+            else if (request.AdditionalDirectories is { } wanted && !SameList(ResolveAdditional(wanted, session.WorkingDirectory), session.AdditionalDirectories))
+            {
+                throw new TaskRequestException("additionalDirectories applies when a session starts. To give this conversation other directories, pass fork: true with them, or omit sessionId to start a new conversation.");
+            }
+
+            // A resumed or forked session starts with the agent's defaults, so select again what the
+            // session used, unless the call gives something else.
+            if (resumed)
+            {
+                quietModel = model is null;
+                quietThinking = thinking is null;
+                model ??= session.Model;
+                thinking ??= session.Thinking;
+            }
         }
         else
         {
-            string directory = ResolveDirectory(workingDirectory);
-            PermissionLevel initial = permission ?? _settings.DefaultPermission;
-            JsonObject info = await _client.NewSessionAsync(directory, PermissionPolicy.Instructions(initial), cancellationToken).ConfigureAwait(false);
-            session = new Session(info.Str("sessionId")!, directory, info);
+            if (request.Fork)
+            {
+                throw new TaskRequestException("fork needs the sessionId of the session to branch from.");
+            }
+
+            string directory = ResolveDirectory(request.WorkingDirectory);
+            PermissionLevel initial = request.Permission ?? _settings.DefaultPermission;
+            IReadOnlyList<string> directories = ResolveAdditional(request.AdditionalDirectories ?? [], directory);
+            WorktreeInfo? worktree = null;
+            if (request.Worktree)
+            {
+                if (initial == PermissionLevel.ReadOnly)
+                {
+                    throw new TaskRequestException("worktree needs the accept-edits or full-access level, because a read-only task changes no files.");
+                }
+
+                worktree = await Worktree.CreateAsync(directory, _settings.StateDirectory, cancellationToken).ConfigureAwait(false);
+                directory = worktree.WorkingDirectory;
+            }
+
+            JsonObject info = await _client.NewSessionAsync(directory, PermissionPolicy.Instructions(initial), directories, cancellationToken).ConfigureAwait(false);
+            session = new Session(info.Str("sessionId")!, directory, info) { AdditionalDirectories = directories, Worktree = worktree };
             _sessions[session.Id] = session;
-            KnownModels = AcpClient.DescribeModels(info);
-            KnownThinkingLevels = AcpClient.DescribeThinkingLevels(info);
+            Remember(info);
+            model ??= _settings.DefaultModel;
+            thinking ??= _settings.DefaultThinking;
 
             // The agent can run commands in a different root than the session directory, so state it in the prompt.
-            text = $"Working directory for this task: {directory}\n\n{prompt}";
+            text = $"Working directory for this task: {directory}\n\n{request.Prompt}";
+            if (worktree is not null)
+            {
+                notes.Add($"Gemini works in a git worktree of its own, at {worktree.Path}, on the new branch {worktree.Branch}, so the user's checkout stays as it is. "
+                    + (worktree.Dirty ? "The repository has uncommitted changes, which the worktree doesn't hold: it starts from the last commit. " : "")
+                    + $"To see the result: git -C \"{worktree.Path}\" status, and git -C \"{worktree.Path}\" diff HEAD. To take it: commit there and merge the branch, or apply the diff. "
+                    + $"To discard it: git worktree remove --force \"{worktree.Path}\", then git branch -D {worktree.Branch}.");
+            }
         }
 
         if (model is not null)
@@ -127,18 +179,21 @@ public sealed class TaskManager
             try
             {
                 string? selected = await _client.SelectModelAsync(session.Id, session.Info, model, cancellationToken).ConfigureAwait(false);
-                if (selected is null)
-                {
-                    notes.Add($"Model '{model}' isn't available, so the agent's current model was used. Available models: {Shorten(AcpClient.DescribeModels(session.Info))}.");
-                }
-                else
+                if (selected is not null)
                 {
                     session.Model = selected;
+                }
+                else if (!quietModel)
+                {
+                    notes.Add($"Model '{model}' isn't available, so the agent's current model was used. Available models: {Shorten(AcpClient.DescribeModels(session.Info))}.");
                 }
             }
             catch (JsonRpcException ex)
             {
-                notes.Add($"The agent rejected model '{model}' ({ex.Message}), so its current model was used.");
+                if (!quietModel)
+                {
+                    notes.Add($"The agent rejected model '{model}' ({ex.Message}), so its current model was used.");
+                }
             }
         }
 
@@ -151,9 +206,12 @@ public sealed class TaskManager
                 if (selected is null)
                 {
                     List<string> levels = AcpClient.DescribeThinkingLevels(session.Info);
-                    notes.Add(levels.Count == 0
-                        ? $"The agent doesn't offer a thinking level, so '{thinking}' was ignored."
-                        : $"Thinking level '{thinking}' isn't available, so the current level was used. Available levels: {string.Join(", ", levels)}.");
+                    if (!quietThinking)
+                    {
+                        notes.Add(levels.Count == 0
+                            ? $"The agent doesn't offer a thinking level, so '{thinking}' was ignored."
+                            : $"Thinking level '{thinking}' isn't available, so the current level was used. Available levels: {string.Join(", ", levels)}.");
+                    }
                 }
                 else
                 {
@@ -172,31 +230,54 @@ public sealed class TaskManager
             }
             catch (JsonRpcException ex)
             {
-                notes.Add($"The agent rejected thinking level '{thinking}' ({ex.Message}), so its current level was used.");
+                if (!quietThinking)
+                {
+                    notes.Add($"The agent rejected thinking level '{thinking}' ({ex.Message}), so its current level was used.");
+                }
             }
         }
 
-        session.Permission = permission ?? session.Permission ?? _settings.DefaultPermission;
-        _store.Save(new StoredSession(session.Id, session.WorkingDirectory, session.Permission.Value, session.Model, session.Thinking));
+        session.Permission = request.Permission ?? session.Permission ?? _settings.DefaultPermission;
+        if (request.AllowCommands is { } commands)
+        {
+            session.AllowCommands = ResolveCommands(commands, session.Permission.Value, notes);
+        }
+        else if (session.Permission != PermissionLevel.AcceptEdits)
+        {
+            session.AllowCommands = [];
+        }
 
         if (_settings.AgentDataDirectory is null && session.Permission != PermissionLevel.FullAccess)
         {
             notes.Add($"Permission enforcement is off. {Settings.EnforcementOffReason}");
         }
 
+        List<string> attached = [];
+        List<JsonObject> attachments = Attachments.Build(request, session.WorkingDirectory, session.AdditionalDirectories, session.Permission.Value, _client.AcceptsImages, _client.AcceptsEmbeddedContext, attached);
+
         // State the level in every prompt as well: a follow-up can change the level of a session, and
         // agents other than Antigravity don't take system instructions.
-        text = $"{PermissionPolicy.Instructions(session.Permission.Value)}\n\n{text}";
+        text = $"{PermissionPolicy.Instructions(session.Permission.Value, session.AdditionalDirectories, session.AllowCommands)}\n\n{text}";
+        var blocks = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text });
+        foreach (JsonObject attachment in attachments)
+        {
+            blocks.Add((JsonNode)attachment);
+        }
 
         var task = new DelegatedTask
         {
             Id = $"task-{Interlocked.Increment(ref _nextTask)}",
             SessionId = session.Id,
-            Title = string.IsNullOrWhiteSpace(title) ? Summarize(prompt) : title.Trim(),
+            Title = string.IsNullOrWhiteSpace(request.Title) ? Summarize(request.Prompt) : request.Title.Trim(),
             WorkingDirectory = session.WorkingDirectory,
             Permission = session.Permission.Value,
             Model = session.Model,
             Thinking = session.Thinking,
+            AdditionalDirectories = session.AdditionalDirectories,
+            AllowCommands = session.AllowCommands,
+            Attachments = attached,
+            Worktree = session.Worktree,
+            AsksUser = request.AskUser && session.Permission != PermissionLevel.FullAccess,
             ViolationHandler = OnViolation,
         };
 
@@ -205,11 +286,225 @@ public sealed class TaskManager
             task.AddNote(note);
         }
 
+        session.Title ??= task.Title;
+        session.TaskCount++;
+        session.LastUsed = DateTime.UtcNow;
+        _store.Save(new StoredSession(session.Id, session.WorkingDirectory, session.Permission.Value, session.Model, session.Thinking)
+        {
+            Title = Secrets.Redact(session.Title),
+            LastUsed = session.LastUsed,
+            Tasks = session.TaskCount,
+            AdditionalDirectories = session.AdditionalDirectories,
+            ForkedFrom = session.ForkedFrom,
+        });
+
         _tasks[task.Id] = task;
         session.Current = task;
-        session.Turn = Task.Run(() => RunAsync(task, text));
+        session.Turn = Task.Run(() => RunAsync(task, session, blocks));
         Prune();
         return task;
+    }
+
+    private void Remember(JsonObject info)
+    {
+        KnownModels = AcpClient.DescribeModels(info);
+        KnownThinkingLevels = AcpClient.DescribeThinkingLevels(info);
+        KnownTier = AcpClient.DescribeTier(info) ?? KnownTier;
+    }
+
+    /// <summary>Gets the name of the user's plan, if the agent reported one.</summary>
+    public string? KnownTier { get; private set; }
+
+    /// <summary>Learns the models and the thinking levels from a session that it creates and closes, without ever starting a sign-in.</summary>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns><see langword="null"/> on success or when there is nothing to learn, and otherwise why the agent refused.</returns>
+    /// <remarks>The server only does this for an agent that can close a session, so that the probe leaves nothing behind.</remarks>
+    public async Task<string?> ProbeAsync(CancellationToken cancellationToken)
+    {
+        if (KnownModels.Count > 0 || !_client.CanCloseSessions)
+        {
+            return null;
+        }
+
+        try
+        {
+            JsonObject info = await _client.ProbeSessionAsync(Environment.CurrentDirectory, cancellationToken).ConfigureAwait(false);
+            Remember(info);
+            if (info.Str("sessionId") is { } id)
+            {
+                await _client.CloseSessionAsync(id).ConfigureAwait(false);
+            }
+
+            return null;
+        }
+        catch (JsonRpcException ex)
+        {
+            return AcpClient.IsAuthenticationError(ex.Code, ex.Message) ? "not signed in" : ex.Message;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException)
+        {
+            return ex.Message;
+        }
+    }
+
+    // Releases the sessions that no task used for a while. A follow-up resumes them from the list on disk.
+    private async Task CloseIdleSessionsAsync()
+    {
+        if (!_client.CanCloseSessions || !_client.CanResumeSessions || _settings.StateDirectory is null)
+        {
+            return;
+        }
+
+        // Follow-ups hold the same gate, so a session can't be closed while one resumes it.
+        await _followUpGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            DateTime limit = DateTime.UtcNow - _settings.SessionIdle;
+            foreach (Session session in _sessions.Values.Where(s => s.LastUsed < limit && s.Current is not { State: TaskState.Running } && s.Turn is not { IsCompleted: false }).ToList())
+            {
+                if (_sessions.TryRemove(new KeyValuePair<string, Session>(session.Id, session)) && await _client.CloseSessionAsync(session.Id).ConfigureAwait(false))
+                {
+                    Log.Info($"Closed session {session.Id}, which was idle. A follow-up resumes it.");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            _followUpGate.Release();
+        }
+    }
+
+    private async Task<Session> ForkAsync(Session parent, TaskRequest request, List<string> notes, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<string> directories = request.AdditionalDirectories is { } wanted ? ResolveAdditional(wanted, parent.WorkingDirectory) : parent.AdditionalDirectories;
+        JsonObject info;
+        try
+        {
+            info = await _client.ForkSessionAsync(parent.Id, parent.WorkingDirectory, directories, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NotSupportedException)
+        {
+            throw new TaskRequestException("This agent can't fork sessions. Omit fork to continue the session, or omit sessionId to start a new conversation.");
+        }
+        catch (JsonRpcException ex)
+        {
+            throw new TaskRequestException($"The agent couldn't fork session '{parent.Id}' ({ex.Message}). Omit fork to continue the session, or omit sessionId to start a new conversation.");
+        }
+
+        // The fork answers with the options of the new session, or with nothing but its identifier.
+        var session = new Session(info.Str("sessionId")!, parent.WorkingDirectory, info.ContainsKey("configOptions") || info.ContainsKey("models") ? info : parent.Info)
+        {
+            Permission = parent.Permission,
+            Model = parent.Model,
+            Thinking = parent.Thinking,
+            AdditionalDirectories = directories,
+            AllowCommands = parent.AllowCommands,
+            Worktree = parent.Worktree,
+            ForkedFrom = parent.Id,
+        };
+        _sessions[session.Id] = session;
+        notes.Add($"This task runs in a new session that branches from session {parent.Id}. Gemini keeps what it learned there, and session {parent.Id} stays as it was.");
+        Log.Info($"Forked session {parent.Id} into {session.Id}.");
+        return session;
+    }
+
+    private static bool SameList(IReadOnlyList<string> a, IReadOnlyList<string> b) =>
+        a.Count == b.Count && a.All(item => b.Contains(item, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>The most directories that a task can add to its working directory.</summary>
+    public const int MaxAdditionalDirectories = 8;
+
+    /// <summary>Checks the directories that a task adds to its working directory.</summary>
+    /// <remarks>
+    /// A directory that would open the whole disk, the home directory, or the agent's own files defeats the
+    /// purpose of the levels below full-access, so the server refuses it.
+    /// </remarks>
+    private static IReadOnlyList<string> ResolveAdditional(IReadOnlyList<string> given, string workingDirectory)
+    {
+        if (given.Count > MaxAdditionalDirectories)
+        {
+            throw new TaskRequestException($"A task takes at most {MaxAdditionalDirectories} additional directories, and this one has {given.Count}.");
+        }
+
+        List<string> result = [];
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        foreach (string item in given)
+        {
+            string directory;
+            try
+            {
+                directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(item.Trim()));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                throw new TaskRequestException($"The additional directory '{item}' isn't a valid path.");
+            }
+
+            if (!Path.IsPathFullyQualified(item.Trim()))
+            {
+                throw new TaskRequestException($"The additional directory '{item}' must be an absolute path.");
+            }
+
+            if (!Directory.Exists(directory))
+            {
+                throw new TaskRequestException($"The additional directory '{directory}' doesn't exist.");
+            }
+
+            if (Path.GetPathRoot(directory) == directory || Path.GetDirectoryName(directory) is null
+                || (home.Length > 0 && PermissionPolicy.IsInside(home, directory))
+                || (Acp.AgentProcess.GeminiHome() is { } gemini && (PermissionPolicy.IsInside(directory, gemini) || PermissionPolicy.IsInside(gemini, directory))))
+            {
+                throw new TaskRequestException($"The additional directory '{directory}' is too broad: it is a drive, the home directory or a folder above it, or Antigravity's own folder. Name the project folder that the task needs.");
+            }
+
+            if (!PermissionPolicy.IsInside(directory, workingDirectory) && !result.Contains(directory, StringComparer.OrdinalIgnoreCase))
+            {
+                result.Add(directory);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>The most command lines that the user can approve for a task.</summary>
+    public const int MaxAllowedCommands = 10;
+
+    private static IReadOnlyList<string> ResolveCommands(IReadOnlyList<string> given, PermissionLevel permission, List<string> notes)
+    {
+        List<string> result = [.. given.Select(PermissionPolicy.NormalizeCommand).Where(command => command.Length > 0).Distinct(StringComparer.Ordinal)];
+        if (result.Count == 0)
+        {
+            return [];
+        }
+
+        if (permission == PermissionLevel.ReadOnly)
+        {
+            throw new TaskRequestException("allowCommands needs the accept-edits level: a build or a test run writes files, which read-only doesn't allow. Use accept-edits if the user agrees, or omit allowCommands.");
+        }
+
+        if (permission == PermissionLevel.FullAccess)
+        {
+            notes.Add("allowCommands has no effect at the full-access level, which already runs any command.");
+            return [];
+        }
+
+        if (result.Count > MaxAllowedCommands)
+        {
+            throw new TaskRequestException($"A task takes at most {MaxAllowedCommands} approved commands, and this one has {result.Count}.");
+        }
+
+        foreach (string command in result)
+        {
+            if (command.Length > 300 || command.Any(c => char.IsControl(c) || c is '`' or ';' or '|' or '&' or '<' or '>' or '\n'))
+            {
+                throw new TaskRequestException($"The approved command '{command}' must be one plain command line of at most 300 characters, without ;, |, &, <, >, or backticks.");
+            }
+        }
+
+        return result;
     }
 
     /// <summary>The number of tasks that the server keeps. Beyond it, the oldest finished tasks are forgotten.</summary>
@@ -270,7 +565,7 @@ public sealed class TaskManager
         JsonObject info;
         try
         {
-            info = await _client.ResumeSessionAsync(stored.Id, stored.WorkingDirectory, cancellationToken).ConfigureAwait(false);
+            info = await _client.ResumeSessionAsync(stored.Id, stored.WorkingDirectory, stored.AdditionalDirectories, cancellationToken).ConfigureAwait(false);
         }
         catch (NotSupportedException)
         {
@@ -297,11 +592,14 @@ public sealed class TaskManager
             Permission = level,
             Model = stored.Model,
             Thinking = stored.Thinking,
+            Title = stored.Title,
+            TaskCount = stored.Tasks,
+            AdditionalDirectories = stored.AdditionalDirectories,
+            ForkedFrom = stored.ForkedFrom,
         };
         session = _sessions.GetOrAdd(session.Id, session);
-        KnownModels = AcpClient.DescribeModels(info);
-            KnownThinkingLevels = AcpClient.DescribeThinkingLevels(info);
-        notes.Add("Gemini Sidekick resumed this session, which started before the server or the agent restarted. Gemini keeps the conversation so far.");
+        Remember(info);
+        notes.Add("Gemini Sidekick resumed this session, which started before a restart or was released after a time without use. Gemini keeps the conversation so far.");
         Log.Info($"Resumed session {session.Id} in {session.WorkingDirectory}.");
         return session;
     }
@@ -373,14 +671,23 @@ public sealed class TaskManager
     /// </summary>
     public const int MaxResumes = 3;
 
-    private async Task RunAsync(DelegatedTask task, string text)
+    private async Task RunAsync(DelegatedTask task, Session session, JsonArray prompt)
     {
+        JsonArray blocks = prompt;
         double inputTokens = 0, outputTokens = 0;
         int usageTurns = 0;
 
         // The usage note goes in with the final state, because a waiting caller renders the task right away.
-        void Finish(TaskState state, string? stopReason, string? error)
+        async Task FinishAsync(TaskState state, string? stopReason, string? error)
         {
+            if (session.Worktree is { } worktree && await Worktree.ChangesAsync(worktree).ConfigureAwait(false) is { } changes)
+            {
+                task.AddNote(changes.Count == 0
+                    ? $"The worktree {worktree.Path} has no changes."
+                    : $"Changes in the worktree {worktree.Path} (git status --short): {string.Join("; ", changes.Take(30))}{(changes.Count > 30 ? $"; and {changes.Count - 30} more" : "")}.");
+            }
+
+            session.LastUsed = DateTime.UtcNow;
             string? note = inputTokens > 0 || outputTokens > 0
                 ? $"Token usage: {inputTokens:0} input, {outputTokens:0} output{(usageTurns > 1 ? $", in {usageTurns} turns" : "")}."
                 : null;
@@ -392,7 +699,7 @@ public sealed class TaskManager
             while (true)
             {
                 task.BeginTurn();
-                JsonObject outcome = await _client.PromptAsync(task.SessionId, text, CancellationToken.None).ConfigureAwait(false);
+                JsonObject outcome = await _client.PromptAsync(task.SessionId, blocks, CancellationToken.None).ConfigureAwait(false);
                 string stopReason = outcome.Str("stopReason") ?? "end_turn";
                 string? error = outcome["error"] is { } node ? node.Str("message") ?? node.ToJsonString() : null;
                 TaskState state = stopReason switch
@@ -424,14 +731,14 @@ public sealed class TaskManager
                     if (task.TryBeginResume(MaxResumes))
                     {
                         Log.Info($"{task.Id}: the agent stopped on a denied operation. Resuming the turn ({task.Resumes} of {MaxResumes}).");
-                        text = ContinuationPrompt(task, final: task.Resumes == MaxResumes);
+                        blocks = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = ContinuationPrompt(task, final: task.Resumes == MaxResumes) });
                         continue;
                     }
 
                     if (task.CancelRequested)
                     {
                         // The caller cancelled the task while the agent was ending the turn.
-                        Finish(task.HasViolation ? TaskState.Failed : TaskState.Cancelled, "cancelled", null);
+                        await FinishAsync(task.HasViolation ? TaskState.Failed : TaskState.Cancelled, "cancelled", null).ConfigureAwait(false);
                         break;
                     }
 
@@ -443,17 +750,17 @@ public sealed class TaskManager
                         + "Or rephrase the task so that it fits the permission level, or raise the level if the user agrees.";
                 }
 
-                Finish(state, stopReason, error);
+                await FinishAsync(state, stopReason, error).ConfigureAwait(false);
                 break;
             }
         }
         catch (JsonRpcException ex)
         {
-            Finish(TaskState.Failed, null, $"The agent returned an error: {ex.Message} (code {ex.Code}).");
+            await FinishAsync(TaskState.Failed, null, $"The agent returned an error: {ex.Message} (code {ex.Code}).").ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
         {
-            Finish(TaskState.Failed, null, ex.Message);
+            await FinishAsync(TaskState.Failed, null, ex.Message).ConfigureAwait(false);
         }
     }
 
@@ -482,7 +789,7 @@ public sealed class TaskManager
             text.Append("The task isn't over. Continue it without that operation: use a form that the permission level accepts, or another way to get the same information, ")
                 .Append("and if there is none, describe what you would have done. When you're done, write your final answer.")
                 .AppendLine().AppendLine()
-                .Append(PermissionPolicy.Instructions(task.Permission));
+                .Append(PermissionPolicy.Instructions(task.Permission, task.AdditionalDirectories, task.AllowCommands));
         }
 
         return text.ToString();
@@ -496,7 +803,7 @@ public sealed class TaskManager
         }
     }
 
-    private string? OnPermissionRequest(string sessionId, JsonObject request)
+    private async Task<string?> OnPermissionRequest(string sessionId, JsonObject request)
     {
         JsonArray? options = request.Arr("options");
         if (!_sessions.TryGetValue(sessionId, out Session? session) || session.Current is not { State: TaskState.Running } task)
@@ -526,10 +833,22 @@ public sealed class TaskManager
         {
             CommandVerdict verdict = commandLine is null
                 ? CommandVerdict.Rejected("the server didn't receive the command line, so it can't tell whether the command only reads")
-                : PermissionPolicy.CheckCommand(commandLine, task.WorkingDirectory);
+                : PermissionPolicy.CheckCommand(commandLine, task.WorkingDirectory, task.AdditionalDirectories);
             allow = verdict.Allowed;
             reason = verdict.Reason;
-            if (verdict.OutsideWorkingDirectory)
+
+            // A command that the user approved for the task runs as it is, and only as it is.
+            if (!allow && commandLine is not null && task.Permission == PermissionLevel.AcceptEdits
+                && task.AllowCommands.Contains(PermissionPolicy.NormalizeCommand(commandLine), StringComparer.Ordinal))
+            {
+                allow = true;
+                reason = null;
+            }
+            else if (!allow && task.AllowCommands.Count > 0)
+            {
+                reason += $". The commands approved for this task run only exactly as written: {string.Join("; ", task.AllowCommands)}";
+            }
+            else if (verdict.OutsideWorkingDirectory)
             {
                 task.AddNote(OutsideNote);
             }
@@ -542,7 +861,7 @@ public sealed class TaskManager
         // What the agent reads goes to its provider, so only full-access reads outside the working directory.
         // The agent's own data directory, where it keeps its plans and the user's skills, stays readable.
         if (allow && task.Permission != PermissionLevel.FullAccess && kind is "read" or "search"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path, write: false)) is { } outside)
+            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !task.CanRead(path)) is { } outside)
         {
             allow = false;
             reason = $"the path '{outside}' is outside the working directory, and only the full-access level reads there";
@@ -557,6 +876,25 @@ public sealed class TaskManager
             reason = $"the path '{target}' is outside the working directory, and only the full-access level changes files there";
         }
 
+        // With the user's consent to be asked, a denial becomes a question, and the user decides this one operation.
+        if (!allow && task.AsksUser)
+        {
+            string wanted = commandLine is not null ? $"run the command `{commandLine}`" : $"{DescribeRequest(kind)}: {title}";
+            bool? answer = await task.AskUserAsync(
+                $"Gemini asks to {wanted}\n\nThe '{Settings.PermissionName(task.Permission)}' permission level of the task \"{task.Title}\" doesn't allow it: {reason}.\n\nAllow it this once?",
+                _settings.AskUserWait).ConfigureAwait(false);
+            if (answer == true)
+            {
+                allow = true;
+                reason = null;
+                task.AddNote($"The user allowed an operation beyond the '{Settings.PermissionName(task.Permission)}' level: [{kind}] {title}");
+            }
+            else if (answer == false)
+            {
+                reason = "the user was asked and denied it";
+            }
+        }
+
         task.RecordPermission(toolCallId, title, kind, allow, reason);
         Log.Info($"{task.Id}: {(allow ? "allowed" : "denied")} [{kind}] {title}{(reason is null ? "" : $" ({reason})")}");
         return PermissionPolicy.SelectOption(options, allow);
@@ -564,6 +902,16 @@ public sealed class TaskManager
 
     private const string OutsideNote = "Gemini asked to read a file outside the working directory, which only the full-access level allows. "
         + "To let it read there, use that folder as cwd or delegate with full-access.";
+
+    private static string DescribeRequest(string kind) => kind switch
+    {
+        "edit" => "change a file",
+        "delete" => "delete a file",
+        "move" => "move a file",
+        "read" or "search" => "read outside the working directory",
+        "fetch" => "fetch a web page",
+        _ => "do this",
+    };
 
     private static string DescribeKind(string kind) => kind switch
     {
@@ -621,6 +969,20 @@ public sealed class TaskManager
 
     private sealed class Session(string id, string workingDirectory, JsonObject info)
     {
+        public string? Title { get; set; }
+
+        public int TaskCount { get; set; }
+
+        public DateTime LastUsed { get; set; } = DateTime.UtcNow;
+
+        public IReadOnlyList<string> AdditionalDirectories { get; init; } = [];
+
+        public IReadOnlyList<string> AllowCommands { get; set; } = [];
+
+        public WorktreeInfo? Worktree { get; init; }
+
+        public string? ForkedFrom { get; init; }
+
         public string Id { get; } = id;
 
         public string WorkingDirectory { get; } = workingDirectory;

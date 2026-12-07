@@ -41,6 +41,12 @@ public sealed class ToolCallRecord
     public long DeniedAt { get; set; }
 
     public List<string> Paths { get; } = [];
+
+    /// <summary>Gets the file changes that the call reported, as the path, the text before, and the text after.</summary>
+    public List<(string Path, string? OldText, string NewText)> Diffs { get; } = [];
+
+    /// <summary>Gets or sets the command line of a shell command, if the agent reported it.</summary>
+    public string? CommandLine { get; set; }
 }
 
 /// <summary>Tracks one prompt turn that Claude delegated to the agent, and collects what the agent reports.</summary>
@@ -48,6 +54,13 @@ public sealed class ToolCallRecord
 public sealed partial class DelegatedTask
 {
     private const int MaxResultChars = 60_000;
+
+    // Of a longer answer, the report keeps this much of the start. The end, where the conclusions are, gets the rest.
+    private const int HeadChars = 8_000;
+
+    // The most text of file changes that a task keeps for its diff.
+    private const int MaxDiffChars = 4_000_000;
+    private int _diffChars;
 
     private readonly Lock _gate = new();
     private readonly List<(string Key, StringBuilder Text)> _messages = [];
@@ -79,6 +92,121 @@ public sealed partial class DelegatedTask
 
     /// <summary>Gets the thinking level selected for the task, if any.</summary>
     public string? Thinking { get; init; }
+
+    /// <summary>Gets the directories that the task can read besides its working directory.</summary>
+    public IReadOnlyList<string> AdditionalDirectories { get; init; } = [];
+
+    /// <summary>Gets the exact command lines that the user approved for the task.</summary>
+    public IReadOnlyList<string> AllowCommands { get; init; } = [];
+
+    /// <summary>Gets one line for each image and file that the caller attached to the task.</summary>
+    public IReadOnlyList<string> Attachments { get; init; } = [];
+
+    /// <summary>Gets a value indicating whether the task asks the user before the server denies an operation.</summary>
+    public bool AsksUser { get; init; }
+
+    /// <summary>The most questions that a task asks. The client answers no more than this many.</summary>
+    public const int MaxQuestions = 16;
+
+    private readonly Dictionary<string, (string Message, TaskCompletionSource<bool?> Answer)> _questions = [];
+    private int _asked;
+
+    /// <summary>Asks the user whether to allow one operation, and waits for the answer.</summary>
+    /// <param name="message">The question.</param>
+    /// <param name="wait">The longest time to wait.</param>
+    /// <returns>
+    /// <see langword="true"/> or <see langword="false"/> as the user answers, and <see langword="null"/> if
+    /// nobody answers in time, the task ends, or the task already asked too many questions.
+    /// </returns>
+    public async Task<bool?> AskUserAsync(string message, TimeSpan wait)
+    {
+        string key;
+        var answer = new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+        {
+            if (State != TaskState.Running || _cancelRequested || _asked >= MaxQuestions)
+            {
+                return null;
+            }
+
+            key = $"permission-{++_asked}";
+            _questions[key] = (message, answer);
+            _activity = "Waiting for the user's answer";
+        }
+
+        try
+        {
+            Task finished = await Task.WhenAny(answer.Task, Task.Delay(wait)).ConfigureAwait(false);
+            if (finished != answer.Task)
+            {
+                AddNote($"Gemini Sidekick asked the user about an operation and got no answer in {FormatElapsed(wait)}, so it denied the operation.");
+                return null;
+            }
+
+            return await answer.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _questions.Remove(key);
+                if (State == TaskState.Running)
+                {
+                    _activity = "Working";
+                }
+            }
+        }
+    }
+
+    /// <summary>Lists the questions that wait for the user's answer.</summary>
+    /// <returns>The key and the text of each question.</returns>
+    public List<(string Key, string Message)> PendingQuestions()
+    {
+        lock (_gate)
+        {
+            return [.. _questions.Select(question => (question.Key, question.Value.Message))];
+        }
+    }
+
+    /// <summary>Records the user's answer to a question. An unknown key has no effect.</summary>
+    /// <param name="key">The key of the question.</param>
+    /// <param name="allow">The answer.</param>
+    public void AnswerUser(string key, bool allow)
+    {
+        lock (_gate)
+        {
+            if (_questions.TryGetValue(key, out (string Message, TaskCompletionSource<bool?> Answer) question))
+            {
+                question.Answer.TrySetResult(allow);
+            }
+        }
+    }
+
+    private void DropQuestionsLocked()
+    {
+        foreach ((string _, TaskCompletionSource<bool?> answer) in _questions.Values)
+        {
+            answer.TrySetResult(null);
+        }
+    }
+
+    /// <summary>Gets the git worktree that the task works in, if it has one.</summary>
+    public WorktreeInfo? Worktree { get; init; }
+
+    /// <summary>Determines whether the task can read a path at its permission level.</summary>
+    /// <param name="path">The path that the agent asks for.</param>
+    /// <returns><see langword="true"/> at full-access, and otherwise for a path in the working directory, in an additional directory, or among the agent's own files.</returns>
+    public bool CanRead(string path) =>
+        Permission == PermissionLevel.FullAccess
+        || PermissionPolicy.IsInside(path, WorkingDirectory)
+        || AdditionalDirectories.Any(directory => IsAbsolute(path) && PermissionPolicy.IsInside(path, directory))
+        || IsAgentPrivatePath(path, write: false);
+
+    private static bool IsAbsolute(string path)
+    {
+        string text = NormalizePath(path.Trim());
+        return text.StartsWith('/') || (text.Length >= 2 && char.IsAsciiLetter(text[0]) && text[1] == ':');
+    }
 
     /// <summary>
     /// Gets or sets the action to run, once, when the agent changes something that the permission level
@@ -285,6 +413,7 @@ public sealed partial class DelegatedTask
         lock (_gate)
         {
             _cancelRequested = true;
+            DropQuestionsLocked();
         }
     }
 
@@ -383,6 +512,7 @@ public sealed partial class DelegatedTask
                 error ??= $"The task was stopped because Gemini went beyond the '{Settings.PermissionName(Permission)}' permission level.";
             }
 
+            DropQuestionsLocked();
             State = state;
             StopReason = stopReason;
             Error = error;
@@ -408,6 +538,7 @@ public sealed partial class DelegatedTask
             }
 
             _cancelRequested = true;
+            DropQuestionsLocked();
             return true;
         }
     }
@@ -441,6 +572,20 @@ public sealed partial class DelegatedTask
             text.AppendLine($"Session: {SessionId}");
             text.AppendLine($"Working directory: {WorkingDirectory}");
             text.AppendLine($"Permission: {Settings.PermissionName(Permission)}{(Model is null ? "" : $" | Model: {Model}")}{(Thinking is null ? "" : $" | Thinking: {Thinking}")}");
+            if (Permission != PermissionLevel.FullAccess && AdditionalDirectories.Count > 0)
+            {
+                text.AppendLine($"Additional directories (read-only): {string.Join("; ", AdditionalDirectories)}");
+            }
+
+            if (AllowCommands.Count > 0)
+            {
+                text.AppendLine($"Approved commands: {string.Join("; ", AllowCommands)}");
+            }
+
+            if (Attachments.Count > 0)
+            {
+                text.AppendLine($"Attached: {string.Join("; ", Attachments)}");
+            }
 
             if (State != TaskState.Running && _toolCalls.Values.Any(call => call.Name.Contains("subagent", StringComparison.OrdinalIgnoreCase)))
             {
@@ -489,8 +634,10 @@ public sealed partial class DelegatedTask
                 text.AppendLine(State == TaskState.Running ? "--- Gemini's output so far ---" : "--- Gemini's output ---");
                 if (answer.Length > MaxResultChars)
                 {
-                    text.AppendLine($"[The first {answer.Length - MaxResultChars} characters are omitted.]");
-                    answer = answer[^MaxResultChars..];
+                    // The start says what the answer is about and the end holds the conclusions, so the middle goes.
+                    text.AppendLine(answer[..HeadChars]);
+                    text.AppendLine().AppendLine($"[{answer.Length - MaxResultChars} characters are omitted here. To read all of it, call gemini_task_status with taskId \"{Id}\" and part \"output\", or read the MCP resource {ResourceUri("output")}.]").AppendLine();
+                    answer = answer[^(MaxResultChars - HeadChars)..];
                 }
 
                 text.AppendLine(answer);
@@ -505,7 +652,106 @@ public sealed partial class DelegatedTask
                 text.AppendLine().AppendLine($"To send a follow-up in the same conversation, call gemini_delegate with sessionId \"{SessionId}\".");
             }
 
+            if (State != TaskState.Running && _toolOrder.Count > 0)
+            {
+                text.AppendLine($"For every tool call{(_diffChars > 0 ? " or the file changes" : "")}, if you need them, call gemini_task_status with taskId \"{Id}\" and part \"tools\"{(_diffChars > 0 ? " or \"diff\"" : "")}.");
+            }
+
             return text.ToString().TrimEnd();
+        }
+    }
+
+    /// <summary>Gets the address of one of the task's MCP resources.</summary>
+    /// <param name="part"><c>output</c>, <c>tools</c>, or <c>diff</c>.</param>
+    /// <returns>The address.</returns>
+    public string ResourceUri(string part) => $"gemini-sidekick://tasks/{Id}/{part}";
+
+    /// <summary>Gets a value indicating whether the agent reported the content of a file change.</summary>
+    public bool HasDiff
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _diffChars > 0;
+            }
+        }
+    }
+
+    /// <summary>Gets one line that says what the agent is doing and how far the task is, for a list of tasks.</summary>
+    public string Progress
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int calls = _toolOrder.Count;
+                return calls == 0 ? _activity : $"{_activity} ({calls} tool {(calls == 1 ? "call" : "calls")} so far)";
+            }
+        }
+    }
+
+    /// <summary>Gets everything that the agent wrote, without a limit.</summary>
+    /// <returns>The messages of the agent, in order.</returns>
+    public string FullOutput()
+    {
+        lock (_gate)
+        {
+            return string.Join("\n\n", _messages.Select(m => m.Text.ToString().Trim()).Where(m => m.Length > 0));
+        }
+    }
+
+    /// <summary>Lists every tool call of the task.</summary>
+    /// <returns>One entry per call, with its state, its kind, its files, and the reason if the server denied it.</returns>
+    public string ToolLog()
+    {
+        lock (_gate)
+        {
+            var text = new StringBuilder();
+            text.AppendLine($"Task {Id}: {_toolOrder.Count} tool {(_toolOrder.Count == 1 ? "call" : "calls")}");
+            int number = 0;
+            foreach (ToolCallRecord call in _toolOrder.Select(id => _toolCalls[id]))
+            {
+                string outcome = call.Violation ? "ran without asking, beyond the permission level" : call.Denied ? "denied" : call.Status;
+                text.AppendLine($"{++number}. [{call.Kind}] {call.Title} ({outcome})");
+                if (call.CommandLine is not null && call.CommandLine != call.Title)
+                {
+                    text.AppendLine($"   Command: {call.CommandLine}");
+                }
+
+                foreach (string path in call.Paths)
+                {
+                    text.AppendLine($"   Path: {path}");
+                }
+
+                if (call.DenialReason is not null)
+                {
+                    text.AppendLine($"   Denied because {call.DenialReason}.");
+                }
+            }
+
+            return text.ToString().TrimEnd();
+        }
+    }
+
+    /// <summary>Writes the file changes that the agent reported, as unified diffs.</summary>
+    /// <returns>The diffs in the order of the changes, or a line that says that there are none.</returns>
+    public string Diff()
+    {
+        lock (_gate)
+        {
+            var text = new StringBuilder();
+            foreach (ToolCallRecord call in _toolOrder.Select(id => _toolCalls[id]).Where(call => !call.Denied && call.Status != "failed"))
+            {
+                foreach ((string path, string? oldText, string newText) in call.Diffs)
+                {
+                    text.Append(TextDiff.Unified(path, oldText, newText));
+                }
+            }
+
+            return text.Length == 0
+                ? "The agent reported the content of no file change in this task. Use git diff in the working directory to see what changed."
+                : text.ToString().TrimEnd();
         }
     }
 
@@ -594,6 +840,36 @@ public sealed partial class DelegatedTask
         if (update.Str("status") is { } status)
         {
             record.Status = status;
+        }
+
+        if ((update.Obj("rawInput").Str("CommandLine") ?? update.Obj("rawInput").Str("command") ?? update.Obj("args").Str("CommandLine")) is { Length: > 0 } commandLine)
+        {
+            record.CommandLine = commandLine;
+        }
+
+        // An edit reports the file before and after. The last report of a call replaces the earlier ones.
+        List<(string, string?, string)> diffs = [];
+        foreach (JsonNode? item in update.Arr("content") ?? [])
+        {
+            if (item.Str("type") == "diff" && item.Str("path") is { } diffPath && item.Str("newText") is { } newText)
+            {
+                diffs.Add((NormalizePath(diffPath), item.Str("oldText"), newText));
+            }
+        }
+
+        if (diffs.Count > 0)
+        {
+            _diffChars -= record.Diffs.Sum(diff => (diff.OldText?.Length ?? 0) + diff.NewText.Length);
+            record.Diffs.Clear();
+            foreach ((string path, string? oldText, string newText) diff in diffs)
+            {
+                int size = (diff.oldText?.Length ?? 0) + diff.newText.Length;
+                if (_diffChars + size <= MaxDiffChars)
+                {
+                    record.Diffs.Add(diff);
+                    _diffChars += size;
+                }
+            }
         }
 
         foreach (JsonNode? location in update.Arr("locations") ?? [])

@@ -168,6 +168,35 @@ public static partial class PermissionPolicy
         _ => SingleTurn,
     };
 
+    /// <summary>Writes the instructions for a permission level and for what a task adds to it.</summary>
+    /// <param name="level">The permission level of the task.</param>
+    /// <param name="additionalDirectories">The directories that the task can read besides its working directory.</param>
+    /// <param name="allowedCommands">The exact command lines that the user approved for the task.</param>
+    /// <returns>The instructions.</returns>
+    public static string Instructions(PermissionLevel level, IReadOnlyList<string> additionalDirectories, IReadOnlyList<string> allowedCommands)
+    {
+        string text = Instructions(level);
+        if (level != PermissionLevel.FullAccess && additionalDirectories.Count > 0)
+        {
+            text += " Besides the working directory, you can read, but not change, files in these directories, which you name with absolute paths: "
+                + string.Join("; ", additionalDirectories) + ".";
+        }
+
+        if (level == PermissionLevel.AcceptEdits && allowedCommands.Count > 0)
+        {
+            text += " The user also approved these commands, which you can run to check your work. Write each exactly as it is here, alone on the command line, "
+                + "from the working directory: " + string.Join("; ", allowedCommands.Select(command => $"`{command}`")) + ".";
+        }
+
+        return text;
+    }
+
+    /// <summary>Normalizes a command line for the comparison with the commands that the user approved.</summary>
+    /// <param name="commandLine">The command line.</param>
+    /// <returns>The line without leading, trailing, or repeated spaces.</returns>
+    public static string NormalizeCommand(string commandLine) =>
+        string.Join(' ', commandLine.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries));
+
     /// <summary>States the forms of shell command that <see cref="CheckCommand"/> accepts, for the agent.</summary>
     private const string CommandRules =
         "You can run shell commands that only read, to list directories and print and search files. The server checks each " +

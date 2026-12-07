@@ -19,6 +19,7 @@ public static class Program
         Usage:
           gemini-sidekick                      Runs the MCP server over stdio. MCP clients start it this way.
           gemini-sidekick doctor [options]     Checks the agent installation and, optionally, runs a test prompt.
+          gemini-sidekick logout [--yes]       Signs out of Antigravity, to sign in with another Google account.
           gemini-sidekick --version            Prints the version.
 
         Doctor options:
@@ -34,7 +35,9 @@ public static class Program
           GEMINI_SIDEKICK_STATE_DIR            Directory of the list of sessions to resume after a restart. 'none' keeps it in memory.
           GEMINI_SIDEKICK_DEFAULT_PERMISSION   read-only, accept-edits, or full-access. Default: read-only
           GEMINI_SIDEKICK_DEFAULT_MODEL        Model for tasks that don't name one.
+          GEMINI_SIDEKICK_DEFAULT_THINKING     Thinking level for new sessions that don't name one, such as low or high.
           GEMINI_SIDEKICK_DEFAULT_WAIT         Seconds that a blocking delegation waits. Default: 240
+          GEMINI_SIDEKICK_SESSION_IDLE         Seconds after which an unused session is released in the agent. Default: 1800
           GEMINI_SIDEKICK_START_TIMEOUT        Seconds to wait for the agent to start. Default: 120
           GEMINI_SIDEKICK_LOGIN_WAIT           Seconds to wait for the Google sign-in. Default: 120
           GEMINI_SIDEKICK_LOG_LEVEL            warn, info, debug, or trace. Default: info
@@ -63,6 +66,9 @@ public static class Program
             case "doctor":
                 return await Doctor.RunAsync(settings, args[1..]).ConfigureAwait(false);
 
+            case "logout":
+                return await LogoutAsync(settings, args[1..]).ConfigureAwait(false);
+
             case null or "serve":
                 return await ServeAsync(settings).ConfigureAwait(false);
 
@@ -70,6 +76,56 @@ public static class Program
                 Console.Error.WriteLine($"Unknown command '{args[0]}'.");
                 Console.Error.WriteLine(Help);
                 return 2;
+        }
+    }
+
+    /// <summary>Signs the user out of the agent, after a confirmation.</summary>
+    /// <remarks>
+    /// Antigravity keeps one sign-in for the computer's user, in the system's credential store. Its other
+    /// clients, such as the Antigravity app, use the same one, so the sign-out reaches them too.
+    /// </remarks>
+    private static async Task<int> LogoutAsync(Settings settings, string[] args)
+    {
+        if (args.Any(arg => arg is "--help" or "-h"))
+        {
+            Console.WriteLine(Help);
+            return 0;
+        }
+
+        if (settings.SignsInAtStart)
+        {
+            Console.Error.WriteLine($"The sign-in method is '{settings.AuthMethod}', which keeps no session to sign out of. Unset GEMINI_SIDEKICK_API_KEY and GEMINI_SIDEKICK_AUTH_METHOD to sign out of the Google account.");
+            return 2;
+        }
+
+        Console.WriteLine("This signs you out of Antigravity on this computer. The Antigravity app and other tools that use the Antigravity CLI share that sign-in, so they are signed out too.");
+        if (!args.Contains("--yes"))
+        {
+            if (Console.IsInputRedirected)
+            {
+                Console.Error.WriteLine("Run the command again with --yes to confirm.");
+                return 2;
+            }
+
+            Console.Write("Continue? [y/N] ");
+            if (Console.ReadLine()?.Trim().ToLowerInvariant() is not ("y" or "yes"))
+            {
+                Console.WriteLine("Nothing changed.");
+                return 0;
+            }
+        }
+
+        await using var client = new AcpClient(settings);
+        try
+        {
+            await client.LogoutAsync(CancellationToken.None).ConfigureAwait(false);
+            Console.WriteLine("Signed out. The next task opens the browser for the Google sign-in.");
+            return 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or TimeoutException or IOException or NotSupportedException or JsonRpc.JsonRpcException or AuthenticationRequiredException)
+        {
+            Console.Error.WriteLine($"Could not sign out: {Secrets.Redact(ex.Message)}");
+            return 1;
         }
     }
 

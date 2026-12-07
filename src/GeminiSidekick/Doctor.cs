@@ -83,14 +83,14 @@ public static class Doctor
             JsonObject session;
             try
             {
-                session = await client.NewSessionAsync(sessionDirectory, null, CancellationToken.None).ConfigureAwait(false);
+                session = await client.NewSessionAsync(sessionDirectory, null, [], CancellationToken.None).ConfigureAwait(false);
             }
             catch (AuthenticationRequiredException) when (!settings.SignsInAtStart)
             {
                 Print("The agent needs a Google sign-in, and it didn't finish yet. Complete it in the browser window that Antigravity opened.");
                 Print("Waiting up to 5 more minutes for the sign-in to finish.");
                 await client.LoginAsync(TimeSpan.FromMinutes(5), CancellationToken.None).ConfigureAwait(false);
-                session = await client.NewSessionAsync(sessionDirectory, null, CancellationToken.None).ConfigureAwait(false);
+                session = await client.NewSessionAsync(sessionDirectory, null, [], CancellationToken.None).ConfigureAwait(false);
             }
 
             Print($"[ OK ] Created session {session.Str("sessionId")}.");
@@ -103,7 +103,7 @@ public static class Doctor
                 return 0;
             }
 
-            DelegatedTask task = await tasks.StartAsync(prompt, "Doctor test prompt", directory, null, PermissionLevel.ReadOnly, null, null, CancellationToken.None).ConfigureAwait(false);
+            DelegatedTask task = await tasks.StartAsync(new TaskRequest(prompt) { Title = "Doctor test prompt", WorkingDirectory = directory, Permission = PermissionLevel.ReadOnly }, CancellationToken.None).ConfigureAwait(false);
             Print($"Sent the prompt as {task.Id}. Waiting for Gemini.");
             await task.Completion.ConfigureAwait(false);
             Print();
