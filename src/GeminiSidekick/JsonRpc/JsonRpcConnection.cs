@@ -244,7 +244,11 @@ public sealed class JsonRpcConnection
             return;
         }
 
-        _ = Task.Run(() => HandleRequestAsync(id.DeepClone(), method, parameters));
+        // Register the request before its handler starts, so that a cancellation that follows it at once finds it.
+        var source = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
+        string key = id.ToJsonString();
+        _incoming[key] = source;
+        _ = Task.Run(() => HandleRequestAsync(id.DeepClone(), key, source, method, parameters));
     }
 
     private void HandleResponse(JsonObject obj, JsonNode? id)
@@ -266,11 +270,9 @@ public sealed class JsonRpcConnection
         }
     }
 
-    private async Task HandleRequestAsync(JsonNode id, string method, JsonNode? parameters)
+    private async Task HandleRequestAsync(JsonNode id, string key, CancellationTokenSource registered, string method, JsonNode? parameters)
     {
-        string key = id.ToJsonString();
-        using var source = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
-        _incoming[key] = source;
+        using CancellationTokenSource source = registered;
 
         var response = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id };
         try
@@ -288,7 +290,7 @@ public sealed class JsonRpcConnection
         {
             response["error"] = BuildError(ex.Code, ex.Message, ex.ErrorData);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (source.IsCancellationRequested)
         {
             // MCP and ACP both say to send nothing more for a request that the peer cancelled.
             return;
@@ -300,7 +302,7 @@ public sealed class JsonRpcConnection
         }
         finally
         {
-            _incoming.TryRemove(key, out _);
+            _incoming.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, source));
         }
 
         try

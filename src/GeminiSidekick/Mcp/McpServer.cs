@@ -31,7 +31,6 @@ public sealed class McpServer
 
     // The identifiers of the tasks that the server returned as MCP tasks. They carry a part that is unique to
     // this process, so that a client that asks again after a restart doesn't get another task's result.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DelegatedTask> _mcpTasks = new();
     private readonly string _instance = Guid.NewGuid().ToString("N")[..8];
 
     private readonly JsonRpcConnection _connection;
@@ -100,15 +99,12 @@ public sealed class McpServer
         if (version is not null && version != StatelessVersion)
         {
             var supported = new JsonArray();
-            foreach (string known in (string[])[StatelessVersion, .. SupportedVersions])
-            {
-                supported.Add((JsonNode)known);
-            }
+            supported.Add((JsonNode)StatelessVersion);
 
             throw new JsonRpcException(UnsupportedProtocolVersion, "Unsupported protocol version", new JsonObject { ["supported"] = supported, ["requested"] = version });
         }
 
-        bool tasks = meta.Obj(CapabilitiesKey).Obj("extensions")?[TasksExtension] is not null;
+        bool tasks = meta.Obj(CapabilitiesKey).Obj("extensions").Obj(TasksExtension) is not null;
         JsonNode? result = await HandleAsync(method, parameters, tasks, cancellationToken).ConfigureAwait(false);
         if (result is JsonObject body)
         {
@@ -173,7 +169,11 @@ public sealed class McpServer
             {
                 // Cancelling waits for the agent for up to 10 seconds. The client learns the outcome from tasks/get.
                 DelegatedTask task = FindMcpTask(parameters).Task;
-                _ = Task.Run(() => _tasks.CancelAsync(task), CancellationToken.None);
+                if (task.TryRequestCancel())
+                {
+                    _ = Task.Run(() => _tasks.CancelAsync(task), CancellationToken.None);
+                }
+
                 return new JsonObject();
             }
 
@@ -185,6 +185,7 @@ public sealed class McpServer
                     ["_meta"] = new JsonObject { ["io.modelcontextprotocol/subscriptionId"] = JsonRpcConnection.CurrentRequestId?.DeepClone() },
                     ["notifications"] = new JsonObject(),
                 };
+                cancellationToken.ThrowIfCancellationRequested();
                 await _connection.NotifyAsync("notifications/subscriptions/acknowledged", acknowledged).ConfigureAwait(false);
                 await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
                 return new JsonObject();
@@ -205,7 +206,7 @@ public sealed class McpServer
     }
 
     private (string Id, DelegatedTask Task) FindMcpTask(JsonNode? parameters) =>
-        parameters.Str("taskId") is { } id && _mcpTasks.TryGetValue(id, out DelegatedTask? task)
+        parameters.Str("taskId") is { } id && id.EndsWith("-" + _instance, StringComparison.Ordinal) && _tasks.Find(id[..^(_instance.Length + 1)]) is { } task
             ? (id, task)
             : throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown task: {parameters.Str("taskId")}");
 
@@ -219,7 +220,7 @@ public sealed class McpServer
     private static JsonObject DescribeMcpTask((string Id, DelegatedTask Task) entry, string resultType)
     {
         DelegatedTask task = entry.Task;
-        TaskState state = task.State;
+        string report = task.Render(out TaskState state);
         var description = new JsonObject
         {
             ["resultType"] = resultType,
@@ -239,9 +240,11 @@ public sealed class McpServer
             // Short tasks end promptly, and long ones don't fill the log with status requests.
             ["pollIntervalMs"] = DateTime.UtcNow - task.Started < TimeSpan.FromSeconds(30) ? 2000 : 10000,
         };
-        if (state is TaskState.Completed or TaskState.Failed)
+
+        // The answer that creates the task is only a handle. The result goes in the answers to tasks/get.
+        if (state is TaskState.Completed or TaskState.Failed && resultType == "complete")
         {
-            description["result"] = TextResult(task.Render(), state == TaskState.Failed);
+            description["result"] = TextResult(report, state == TaskState.Failed);
         }
 
         return description;
@@ -265,7 +268,8 @@ public sealed class McpServer
                     DelegatedTask task = _tasks.Get(RequireString(arguments, "taskId"));
                     double wait = Math.Clamp(arguments.Num("waitSeconds") ?? 0, 0, 3600);
                     await WaitAsync(task, TimeSpan.FromSeconds(wait), progressToken, cancellationToken).ConfigureAwait(false);
-                    return TextResult(task.Render(), task.State == TaskState.Failed);
+                    string report = task.Render(out TaskState state);
+                    return TextResult(report, state == TaskState.Failed);
                 }
 
                 case ToolCatalog.TaskCancel:
@@ -323,9 +327,7 @@ public sealed class McpServer
 
         if (mode == "async" && tasks)
         {
-            (string Id, DelegatedTask Task) entry = ($"{task.Id}-{_instance}", task);
-            _mcpTasks[entry.Id] = task;
-            return DescribeMcpTask(entry, "task");
+            return DescribeMcpTask(($"{task.Id}-{_instance}", task), "task");
         }
 
         if (mode == "wait")
@@ -343,7 +345,8 @@ public sealed class McpServer
             }
         }
 
-        return TextResult(task.Render(), task.State == TaskState.Failed);
+        string text = task.Render(out TaskState final);
+        return TextResult(text, final == TaskState.Failed);
     }
 
     private async Task WaitAsync(DelegatedTask task, TimeSpan timeout, JsonNode? progressToken, CancellationToken cancellationToken)

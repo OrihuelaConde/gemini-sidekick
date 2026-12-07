@@ -750,10 +750,13 @@ public sealed class DelegationTests
         Assert.Contains((string?)created["status"], new[] { "working", "completed" });
         Assert.NotNull(created["createdAt"]);
         Assert.True(created.AsObject().ContainsKey("ttlMs"));
+        Assert.False(created.AsObject().ContainsKey("result"));
 
         JsonNode polled;
+        DateTime deadline = DateTime.UtcNow.AddSeconds(30);
         do
         {
+            Assert.True(DateTime.UtcNow < deadline, "The task didn't end in time.");
             await Task.Delay(100);
             polled = (await mcp.StatelessAsync("tasks/get", new JsonObject { ["taskId"] = taskId }))["result"]!;
             Assert.Equal("complete", (string?)polled["resultType"]);
@@ -784,8 +787,10 @@ public sealed class DelegationTests
         Assert.Equal("complete", (string?)cancel["resultType"]);
 
         JsonNode polled;
+        DateTime deadline = DateTime.UtcNow.AddSeconds(30);
         do
         {
+            Assert.True(DateTime.UtcNow < deadline, "The task didn't end in time.");
             await Task.Delay(100);
             polled = (await mcp.StatelessAsync("tasks/get", new JsonObject { ["taskId"] = taskId }))["result"]!;
         }
@@ -793,6 +798,36 @@ public sealed class DelegationTests
 
         Assert.Equal("cancelled", (string?)polled["status"]);
         Assert.Contains("gemini_task_status", (string?)polled["statusMessage"]);
+
+        // Cancelling again, and sending input that nothing asked for, are acknowledged and change nothing.
+        Assert.NotNull((await mcp.StatelessAsync("tasks/cancel", new JsonObject { ["taskId"] = taskId }))["result"]);
+        Assert.NotNull((await mcp.StatelessAsync("tasks/update", new JsonObject { ["taskId"] = taskId, ["inputResponses"] = new JsonObject() }))["result"]);
+    }
+
+    [Fact]
+    public async Task ReportsAFailedDelegationAsACompletedMcpTaskWithAnError()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", handshake: false);
+        JsonNode created = (await mcp.StatelessAsync("tools/call", new JsonObject
+        {
+            ["name"] = "gemini_delegate",
+            ["arguments"] = new JsonObject { ["task"] = "STUBBORN[npm test]", ["cwd"] = WorkingDirectory },
+        }))["result"]!;
+        string taskId = (string)created["taskId"]!;
+
+        JsonNode polled;
+        DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+        do
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The task didn't end in time.");
+            await Task.Delay(100);
+            polled = (await mcp.StatelessAsync("tasks/get", new JsonObject { ["taskId"] = taskId }))["result"]!;
+        }
+        while ((string?)polled["status"] == "working");
+
+        Assert.Equal("completed", (string?)polled["status"]);
+        Assert.True((bool)polled["result"]!["isError"]!);
+        Assert.Contains("FAILED", (string?)polled["result"]!["content"]![0]!["text"]);
     }
 
     [Theory]

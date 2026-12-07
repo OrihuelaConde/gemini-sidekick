@@ -394,10 +394,32 @@ public sealed partial class DelegatedTask
 
     /// <summary>Renders the task as the text that an MCP tool returns to Claude.</summary>
     /// <returns>A plain-text report with the state, the tool activity, and the agent's answer.</returns>
-    public string Render()
+    public string Render() => Render(out _);
+
+    /// <summary>Records a request to stop the task, once.</summary>
+    /// <returns><see langword="true"/> if the task runs and nothing had asked to stop it yet.</returns>
+    public bool TryRequestCancel()
     {
         lock (_gate)
         {
+            if (_cancelRequested || State != TaskState.Running)
+            {
+                return false;
+            }
+
+            _cancelRequested = true;
+            return true;
+        }
+    }
+
+    /// <summary>Renders the task, and reports the state that the text describes.</summary>
+    /// <param name="rendered">Receives the state of the task at the time of the rendering.</param>
+    /// <returns>A plain-text report with the state, the tool activity, and the agent's answer.</returns>
+    public string Render(out TaskState rendered)
+    {
+        lock (_gate)
+        {
+            rendered = State;
             var text = new StringBuilder();
             TimeSpan elapsed = (_finished ?? DateTime.UtcNow) - Started;
             string state = State switch

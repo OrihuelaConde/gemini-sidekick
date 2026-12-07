@@ -87,6 +87,17 @@ public sealed class TaskManager
             {
                 throw new TaskRequestException($"Session '{sessionId}' is busy with task {running.Id}. Wait for it with gemini_task_status or stop it with gemini_task_cancel.");
             }
+
+            // A task that was cancelled by force can leave its turn running in the agent. A new turn in the
+            // same session would mix with it, so wait for the old one to end.
+            if (session.Turn is { IsCompleted: false } turn)
+            {
+                await Task.WhenAny(turn, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken)).ConfigureAwait(false);
+                if (!turn.IsCompleted)
+                {
+                    throw new TaskRequestException($"Session '{sessionId}' is still stopping its previous task. Try again in a few seconds, or omit sessionId to start a new conversation.");
+                }
+            }
         }
         else
         {
@@ -186,9 +197,31 @@ public sealed class TaskManager
 
         _tasks[task.Id] = task;
         session.Current = task;
-        _ = Task.Run(() => RunAsync(task, text));
+        session.Turn = Task.Run(() => RunAsync(task, text));
+        Prune();
         return task;
     }
+
+    /// <summary>The number of tasks that the server keeps. Beyond it, the oldest finished tasks are forgotten.</summary>
+    public const int MaxTasks = 200;
+
+    private void Prune()
+    {
+        if (_tasks.Count <= MaxTasks)
+        {
+            return;
+        }
+
+        foreach (DelegatedTask old in Tasks.Where(task => task.State != TaskState.Running).Take(_tasks.Count - MaxTasks).ToList())
+        {
+            _tasks.TryRemove(old.Id, out _);
+        }
+    }
+
+    /// <summary>Finds a task by its identifier, if the server still keeps it.</summary>
+    /// <param name="taskId">The task identifier.</param>
+    /// <returns>The task, or <see langword="null"/>.</returns>
+    public DelegatedTask? Find(string taskId) => _tasks.GetValueOrDefault(taskId);
 
     /// <summary>Finds a task by its identifier.</summary>
     /// <param name="taskId">The task identifier.</param>
@@ -578,5 +611,8 @@ public sealed class TaskManager
         public string? Thinking { get; set; }
 
         public DelegatedTask? Current { get; set; }
+
+        /// <summary>Gets or sets the work that runs the turns of the current task in the agent.</summary>
+        public Task? Turn { get; set; }
     }
 }
