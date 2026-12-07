@@ -25,7 +25,7 @@ public sealed class McpServer
         "Gemini doesn't see this conversation. Delegate whole units of work, not a stream of small prompts. " +
         "Run a delegation in the background, as you would a subagent, unless your next step needs its result. " +
         "Where the client runs MCP tasks in the background, gemini_delegate does that by default and the result arrives as a notification. " +
-        "Elsewhere, call it from a background subagent, or pass mode \"async\" and call gemini_task_status later. " +
+        "Elsewhere, pass mode \"async\" and call gemini_task_status later. " +
         "Start with the read-only permission level and widen it only when the task needs to change files or run commands. " +
         "Review Gemini's output before relying on it.";
 

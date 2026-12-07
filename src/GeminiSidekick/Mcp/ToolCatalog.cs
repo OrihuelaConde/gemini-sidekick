@@ -35,9 +35,9 @@ public static class ToolCatalog
                 "your very next step needs the result, don't block on it. Where the client runs MCP tasks in the " +
                 "background, as Claude Code does, the call does that by default: it returns at once, the task shows " +
                 "among the background tasks, and the result arrives as a notification, so just omit mode and go on. " +
-                "If the call blocks instead, the client has no MCP tasks: next time, start a background subagent " +
-                "that makes this call and reports the result, or pass mode \"async\", keep working or answer the " +
-                "user, and collect the result with gemini_task_status when you need it. Pass mode \"wait\" only " +
+                "If the call blocks instead, the client has no MCP tasks: next time, pass mode \"async\", keep " +
+                "working or answer the user, and collect the result with gemini_task_status when you need it. " +
+                "Don't wrap the call in a subagent of your own, which spends the user's tokens only to wait. Pass mode \"wait\" only " +
                 "when you can't continue without the result. If a wait times out, the task keeps running and the result is available " +
                 "through gemini_task_status. The first call can take up to a minute while the agent starts.",
                 $$"""
