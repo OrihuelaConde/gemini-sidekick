@@ -235,7 +235,9 @@ public sealed class McpServer
             ["createdAt"] = task.Started.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture),
             ["lastUpdatedAt"] = (task.Finished ?? DateTime.UtcNow).ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture),
             ["ttlMs"] = null,
-            ["pollIntervalMs"] = 2000,
+
+            // Short tasks end promptly, and long ones don't fill the log with status requests.
+            ["pollIntervalMs"] = DateTime.UtcNow - task.Started < TimeSpan.FromSeconds(30) ? 2000 : 10000,
         };
         if (state is TaskState.Completed or TaskState.Failed)
         {
