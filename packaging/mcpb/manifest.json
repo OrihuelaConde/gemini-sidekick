@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "gemini-sidekick",
   "display_name": "Gemini Sidekick",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Delegate tasks from Claude to Google Gemini models. Claude hands a unit of work to the Antigravity agent on your computer, which carries it out with your own Google sign-in and reports back.",
   "author": {
     "name": "José Luis Orihuela Conde",
@@ -64,7 +64,7 @@
     "default_permission": {
       "type": "string",
       "title": "Default permission level",
-      "description": "What Gemini may do when Claude doesn't say: \"read-only\" (read, search, and fetch web pages), \"accept-edits\" (also change files), or \"full-access\" (also run commands).",
+      "description": "What Gemini may do when Claude doesn't say: \"read-only\" (read and search in the working folder, fetch web pages, and run commands that only read), \"accept-edits\" (also change files in the working folder), or \"full-access\" (also run any command and reach other folders).",
       "required": false,
       "default": "read-only"
     },

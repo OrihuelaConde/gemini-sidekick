@@ -9,7 +9,7 @@ Lets Claude delegate tasks to Google Gemini. The plugin carries the Gemini Sidek
 
 ## Install
 
-1. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), and run `agy` once to sign in with your Google account.
+1. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), and run `agy` once to sign in with your Google account. To use a Gemini API key instead of the sign-in, set `GEMINI_SIDEKICK_API_KEY` in your environment.
 2. Add the marketplace and install the plugin in Claude Code:
 
    ```bash

@@ -12,7 +12,7 @@ public static class Program
     public static string Version { get; } =
         typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
 
-    private const string Help =
+    internal const string Help =
         """
         gemini-sidekick: an MCP server that delegates tasks to Gemini through the Antigravity ACP agent.
 

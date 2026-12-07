@@ -17,6 +17,7 @@ public static class ToolCatalog
     {
         string defaultPermission = Settings.PermissionName(settings.DefaultPermission);
         int defaultWait = (int)settings.DefaultWait.TotalSeconds;
+        string defaultModel = settings.DefaultModel is { } model ? $"{System.Text.Json.JsonEncodedText.Encode(model)}, which the user configured" : "the agent's current model";
 
         return new JsonArray(
             Tool(
@@ -59,11 +60,11 @@ public static class ToolCatalog
                     "permission": {
                       "type": "string",
                       "enum": ["read-only", "accept-edits", "full-access"],
-                      "description": "What Gemini may do. read-only: read and search files, fetch web pages, and run commands that only read, such as ls, grep, and git diff. accept-edits: also create, edit, and delete files. full-access: also run any shell command and read files outside cwd; the other levels only read inside cwd, so set cwd to the folder that the task is about. Defaults to {{defaultPermission}}. Pick the narrowest level that fits the task. The server denies what the level doesn't allow and tells Gemini why, so that Gemini continues another way, and it stops the task and reports it if the agent changes something anyway."
+                      "description": "What Gemini may do. read-only: read and search files, fetch web pages, and run commands that only read, such as ls, grep, and git diff. accept-edits: also create, edit, and delete files. full-access: also run any shell command and read files outside cwd; the other levels only read inside cwd, so set cwd to the folder that the task is about. Defaults to {{defaultPermission}}, and a follow-up keeps the level of its session. Pick the narrowest level that fits the task. The server denies what the level doesn't allow and tells Gemini why, so that Gemini continues another way, and it stops the task and reports it if the agent changes something anyway."
                     },
                     "model": {
                       "type": "string",
-                      "description": "The Gemini model to use, matched against the names that the agent offers (see gemini_status). Defaults to the agent's current model."
+                      "description": "The Gemini model to use, matched against the names that the agent offers (see gemini_status). Defaults to {{defaultModel}}."
                     },
                     "thinking": {
                       "type": "string",
@@ -88,7 +89,8 @@ public static class ToolCatalog
                   "required": ["task"]
                 }
                 """,
-                readOnly: false),
+                readOnly: false,
+                openWorld: true),
             Tool(
                 TaskStatus,
                 "Check a Gemini task",
@@ -135,7 +137,7 @@ public static class ToolCatalog
                 readOnly: true));
     }
 
-    private static JsonObject Tool(string name, string title, string description, string schema, bool readOnly) => new()
+    private static JsonObject Tool(string name, string title, string description, string schema, bool readOnly, bool openWorld = false) => new()
     {
         ["name"] = name,
         ["title"] = title,
@@ -145,7 +147,9 @@ public static class ToolCatalog
         {
             ["title"] = title,
             ["readOnlyHint"] = readOnly,
-            ["openWorldHint"] = true,
+
+            // Only a delegation reaches beyond this computer. The other tools read or stop the server's own tasks.
+            ["openWorldHint"] = openWorld,
         },
     };
 }

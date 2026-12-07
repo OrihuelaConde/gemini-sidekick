@@ -17,11 +17,21 @@ public static class Doctor
         string? directory = null;
         for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--prompt" && i + 1 < args.Length)
+            if (args[i] is "--help" or "-h" or "/?")
+            {
+                Console.WriteLine(Program.Help);
+                return 0;
+            }
+            else if (args[i] is "--prompt" or "--cwd" && i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine($"The doctor option '{args[i]}' needs a value.");
+                return 2;
+            }
+            else if (args[i] == "--prompt")
             {
                 prompt = args[++i];
             }
-            else if (args[i] == "--cwd" && i + 1 < args.Length)
+            else if (args[i] == "--cwd")
             {
                 directory = args[++i];
             }
@@ -38,7 +48,8 @@ public static class Doctor
         string? path = AgentProcess.Locate(settings.AgentCommand);
         if (path is null)
         {
-            Print($"[FAIL] '{settings.AgentCommand}' isn't on PATH. Install the Antigravity CLI (https://antigravity.google/docs/getting-started?tab=cli), or set GEMINI_SIDEKICK_AGY_PATH to the full path of its executable.");
+            bool isPath = settings.AgentCommand.Contains('/') || settings.AgentCommand.Contains('\\');
+            Print($"[FAIL] '{settings.AgentCommand}' {(isPath ? "doesn't exist or isn't executable" : "isn't on PATH")}. Install the Antigravity CLI (https://antigravity.google/docs/getting-started?tab=cli), or set GEMINI_SIDEKICK_AGY_PATH to the full path of its executable.");
             return 1;
         }
 
@@ -66,16 +77,18 @@ public static class Doctor
             Print($"       Sign-in methods offered: {string.Join(", ", methods)}");
 
             string sessionDirectory = Path.GetFullPath(directory ?? Environment.CurrentDirectory);
-            Print("Creating a session to check the sign-in. A browser window opens if the agent needs a Google sign-in.");
+            Print(settings.SignsInAtStart
+                ? $"Creating a session to check the sign-in with the '{settings.AuthMethod}' method."
+                : "Creating a session to check the sign-in. A browser window opens if the agent needs a Google sign-in.");
             JsonObject session;
             try
             {
                 session = await client.NewSessionAsync(sessionDirectory, null, CancellationToken.None).ConfigureAwait(false);
             }
-            catch (AuthenticationRequiredException ex)
+            catch (AuthenticationRequiredException) when (!settings.SignsInAtStart)
             {
-                Print(ex.Message);
-                Print("Waiting up to 5 minutes for the sign-in to finish.");
+                Print("The agent needs a Google sign-in, and it didn't finish yet. Complete it in the browser window that Antigravity opened.");
+                Print("Waiting up to 5 more minutes for the sign-in to finish.");
                 await client.LoginAsync(TimeSpan.FromMinutes(5), CancellationToken.None).ConfigureAwait(false);
                 session = await client.NewSessionAsync(sessionDirectory, null, CancellationToken.None).ConfigureAwait(false);
             }

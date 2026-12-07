@@ -74,7 +74,7 @@ To add Gemini Sidekick to Claude Desktop, install its extension:
 1. Download the extension for your system from the table in [Install](#install).
 2. Open the file. Claude Desktop shows the extension's details.
 3. Click **Install**.
-4. Optional: In the extension's settings, set the path of the `agy` executable, the default permission level, and the default model.
+4. Optional: In the extension's settings, set the path of the `agy` executable, the default permission level, the default model, and a Gemini API key to use instead of the Google sign-in.
 
 ### Claude Code
 
@@ -109,7 +109,7 @@ To register only the server, without the skills, follow these steps:
 
 ### Check the setup
 
-To verify that the server can reach Antigravity, run the `doctor` command of the executable:
+To verify that the server can reach Antigravity, run the `doctor` command of the executable. This applies to a manual installation, where you know the path of the executable. With the Claude Code plugin or the Claude Desktop extension, ask Claude to call `gemini_status` instead, which makes the same checks.
 
 ```bash
 gemini-sidekick doctor
@@ -136,12 +136,12 @@ Ask Claude to delegate in plain language, for example "ask Gemini to review this
 
 | Tool | Purpose |
 |---|---|
-| `gemini_delegate` | Starts a task. Waits for the result by default, or returns immediately with `mode: "async"`. Accepts `task`, `cwd`, `permission`, `model`, `thinking`, `sessionId`, `mode`, and `timeoutSeconds`. |
+| `gemini_delegate` | Starts a task. Runs it in the background where the client supports MCP tasks, and waits for the result elsewhere; `mode` chooses `wait` or `async`. Accepts `task`, `title`, `cwd`, `permission`, `model`, `thinking`, `sessionId`, `mode`, and `timeoutSeconds`. |
 | `gemini_task_status` | Returns the state, tool activity, and output of a task. `waitSeconds` blocks until the task finishes. |
 | `gemini_task_cancel` | Stops a running task. |
-| `gemini_status` | Reports the agent installation, the models, the configuration, and every task of the session. |
+| `gemini_status` | Reports the agent installation, the models and thinking levels, the configuration, every task of the session, and the recent sessions that a follow-up can continue. |
 
-Gemini doesn't see Claude's conversation. Each task runs in its own Antigravity session with only the task text. To send a follow-up that keeps Gemini's context, Claude passes the `sessionId` of the earlier task. The server keeps a list of the sessions that it started, so a follow-up also works after Claude or the agent restarts: the server resumes the session in Antigravity, which keeps the conversation. A `sessionId` that Gemini Sidekick didn't start, such as one of your own Antigravity conversations, is refused. After a restart, a session continues at the level of its last task, or at the default level if that one was higher. To continue at a higher level, Claude passes `permission` again.
+Gemini doesn't see Claude's conversation. Each task runs in its own Antigravity session with only the task text. To send a follow-up that keeps Gemini's context, Claude passes the `sessionId` of the earlier task. The server keeps a list of the sessions that it started, so a follow-up also works after Claude or the agent restarts: the server resumes the session in Antigravity, which keeps the conversation. A `sessionId` that Gemini Sidekick didn't start, such as one of your own Antigravity conversations, is refused. After a restart, a session continues at the level of its last task, capped at the default level. To continue at a higher level, Claude passes `permission` again.
 
 A task takes from half a minute to several minutes, so a delegation runs in the background where the client allows it, as a subagent does:
 
@@ -160,7 +160,7 @@ Every task has a permission level, which decides what Gemini may do on your comp
 | `accept-edits` | In the working directory | Allowed | In the working directory | Read-only commands |
 | `full-access` | Anywhere | Allowed | Allowed | Allowed |
 
-What Gemini reads goes to Google. Below `full-access`, the server therefore denies a read outside the working directory of the task, and a read-only command that names a path outside it, including `..`, a home directory, or an environment variable. To let Gemini read another folder, use that folder as the working directory, or delegate with `full-access`. Two places are exceptions: Antigravity reads its own data in the folders under `~/.gemini`, which hold your skills, and it reads the system's temporary directory without asking, so the server can't deny that. Antigravity also writes its scratch files to the temporary directory without asking, at every level. That is how the agent works, so the server lets it: such a write isn't a violation of the level, and the result lists the file under the files changed. Files in a working directory that is itself inside the temporary directory get no such exception. The files at the top of `~/.gemini`, where other Google tools keep their sign-in, aren't part of the exception. At `accept-edits`, the server also denies an edit, move, or deletion outside the working directory.
+What Gemini reads goes to Google. Below `full-access`, the server therefore denies a read outside the working directory of the task, and a read-only command that names a path outside it, including `..`, a home directory, or an environment variable. To let Gemini read another folder, use that folder as the working directory, or delegate with `full-access`. Two places are exceptions: Antigravity reads its own data directory, `~/.gemini/gemini-sidekick`, and your skills and rules in `~/.gemini/config`, and it reads the system's temporary directory without asking, so the server can't deny that. Antigravity also writes its scratch files to the temporary directory without asking, at every level. That is how the agent works, so the server lets it: such a write isn't a violation of the level, and the result lists the file under the files changed. Files in a working directory that is itself inside the temporary directory get no such exception. The rest of `~/.gemini`, where Antigravity and other Google tools keep sign-ins, a browser profile, and your own conversations, isn't part of the exception. At `accept-edits`, the server also denies an edit, move, or deletion outside the working directory.
 
 Antigravity has no tool to list or search files, and uses the shell for both. Below `full-access`, the server therefore allows a fixed list of commands that only read: commands that list directories and print or search files, such as `ls`, `dir`, `cat`, `grep`, `rg`, `find`, `Get-ChildItem`, `Get-Content`, and `Select-String`, and `git status`, `diff`, `log`, `show`, `ls-files`, and `blame`. It denies every other command, and any command line with a redirection, a command substitution, a script block, parentheses outside quotes, a variable, a space other than a plain space or tab, a PowerShell provider path such as `env:NAME`, or an option that writes a file or starts another program, also when the option is abbreviated, as GNU tools and git allow. The server reads each command line both as a POSIX shell does and as PowerShell does, and accepts it only if both readings pass, so a quote that one shell treats as text and the other doesn't can't hide a second command. The search pattern of `grep`, `rg`, `git grep`, `findstr`, and `Select-String` isn't checked as a path, so a pattern such as `"\.Files"` is accepted.
 
@@ -180,7 +180,7 @@ The first two measures depend on Antigravity's behavior, which Google can change
 
 ## Configure
 
-The server reads its configuration from environment variables. In Claude Desktop, the extension's settings cover the agent path, the default permission level, and the default model. In Claude Code, set them in your user environment, because the plugin's server inherits the environment of Claude Code.
+The server reads its configuration from environment variables. In Claude Desktop, the extension's settings cover the agent path, the default permission level, the default model, and the API key. In Claude Code, set them in your user environment, because the plugin's server inherits the environment of Claude Code.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -253,7 +253,7 @@ Gemini Sidekick has been verified with `agy` 1.5.14 on Windows x64. The builds f
 - **`Could not find 'agy'`:** The server looks for `agy` on the `PATH`, and then in the folder where the Antigravity installer puts it: `%LOCALAPPDATA%\agy\bin` on Windows, and `~/.local/bin` on macOS and Linux. If your copy is elsewhere, set `GEMINI_SIDEKICK_AGY_PATH`, or the agent path in the extension's settings, to the full path of the executable. To find it, run `where.exe agy` on Windows or `which agy` on macOS and Linux.
 - **The first delegation is slow:** The agent starts on the first task and stays running for the rest of the session. A cold start can take up to a minute.
 - **Sign-in errors:** If the Antigravity CLI has no sign-in, the first delegation opens a browser window for it and waits up to two minutes. Complete the Google sign-in there. If the wait runs out, the sign-in stays open, and the next delegation works once you finish it. Alternatively, run `agy acp --login` in a terminal.
-- **Unexpected behavior:** Set `GEMINI_SIDEKICK_LOG_LEVEL` to `trace` and `GEMINI_SIDEKICK_LOG_FILE` to a file path. The log records every JSON-RPC message of both protocols. The agent writes its own log under `.gemini/antigravity-cli/log` in your home directory.
+- **Unexpected behavior:** Set `GEMINI_SIDEKICK_LOG_LEVEL` to `trace` and `GEMINI_SIDEKICK_LOG_FILE` to a file path. The log records every JSON-RPC message of both protocols. The agent writes its own log in its data directory, `~/.gemini/gemini-sidekick`.
 
 Optional: if you use T3 Code on Windows and haven't installed the Antigravity CLI, the server finds the copy of `agy` that T3 Code keeps under `%USERPROFILE%\.t3\tools\antigravity-acp`. That copy moves when T3 Code updates, so install the Antigravity CLI for a stable setup.
 
