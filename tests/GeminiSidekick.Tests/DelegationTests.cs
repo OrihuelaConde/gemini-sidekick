@@ -352,11 +352,18 @@ public sealed class DelegationTests
     [InlineData("C:/Users/Ana/repo-other/file", "C:\\Users\\Ana\\repo", false)]
     [InlineData("C:/Users/Ana/sidekick-outside-test/secret.txt", "C:\\Users\\Ana\\repo", false)]
     [InlineData("src/app.cs", "/work/repo", true)]
-    [InlineData("/work/Repo/src", "/work/repo", false)]
     [InlineData("/work/repo/../other", "/work/repo", false)]
     public void TellsWhetherAPathIsInsideADirectory(string path, string directory, bool expected)
     {
         Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsInside(path, directory));
+    }
+
+    [Fact]
+    public void ComparesNamesAsTheSystemDoes()
+    {
+        // The usual macOS volume doesn't distinguish case, and Linux does.
+        Assert.Equal(OperatingSystem.IsMacOS(), GeminiSidekick.Tasks.PermissionPolicy.IsInside("/work/Repo/src", "/work/repo"));
+        Assert.True(GeminiSidekick.Tasks.PermissionPolicy.IsInside("c:/users/ana/REPO/a", "C:\\Users\\Ana\\repo"));
     }
 
     [Fact]
