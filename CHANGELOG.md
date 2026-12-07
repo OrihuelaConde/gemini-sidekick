@@ -11,7 +11,18 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - A follow-up with the `sessionId` of an earlier task works after a restart of the server or the agent. The server keeps the list of the sessions that it started in `gemini-sidekick-sessions.json`, in a folder of its own outside `~/.gemini`, and resumes them with `session/resume`. It refuses sessions that it didn't start, and continues a resumed session at no more than the default level unless the call gives one. Several servers can share the list.
 - Background delegations. The server speaks MCP protocol revision 2026-07-28 next to the earlier ones, and the [MCP tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview). With a client that runs MCP tasks, such as Claude Code v2.1.304 or later, `gemini_delegate` returns at once, the task runs in the background, and Claude gets the result as a notification, as with a subagent. `mode: "wait"` keeps the call waiting.
 - Sign-in with a Gemini API key (`GEMINI_SIDEKICK_API_KEY`, and the optional API key in the Claude Desktop extension) or with Gemini Enterprise Agent Platform (`GEMINI_SIDEKICK_AUTH_METHOD=agent-platform`). The key reaches `agy` only through its environment. A task with an invalid key fails with a message that says so.
-- `gemini_status` lists the thinking levels and the most recent sessions that a follow-up can continue.
+- Forks. With `fork: true` and a `sessionId`, a task runs in a new session that branches from that one, so Claude can explore alternatives in parallel from what Gemini already learned. The original session stays as it was.
+- Images and files. `images` and `files` take the paths of screenshots, diagrams, diffs, logs, or specs, which the server reads and sends with the task. Their content doesn't go through Claude's context, and Gemini has them without a tool call.
+- Additional directories. `additionalDirectories` names other folders that a task below `full-access` can read, but not change, such as a sibling repository.
+- Approved commands. At `accept-edits`, `allowCommands` names the exact build, lint, or test command lines that Gemini can run to check its work, without `full-access`.
+- Git worktree. When the user asks for it, `worktree: true` makes Gemini work in a worktree and a branch of its own, so its edits don't touch the user's checkout.
+- Results in full, on request. `gemini_task_status` with `part` returns everything that Gemini wrote, every tool call, or the file changes as unified diffs. The same parts are MCP resources.
+- The `second-opinion` skill, which asks Gemini to challenge a plan before Claude acts on it. For clients without skills, such as Claude Desktop, the server offers `delegate`, `review`, and `second-opinion` as MCP prompts.
+- `gemini_status` reports the sign-in state, the plan, the models, and the thinking levels before the first task, and lists the recent sessions with their title, model, and last use, the ones of the current folder first. It warns about the Orchestrator and Claude models that Antigravity offers.
+- `GEMINI_SIDEKICK_DEFAULT_THINKING`, and a matching setting in the Claude Desktop extension, sets the thinking level of new sessions.
+- `gemini-sidekick logout` signs out of Antigravity, to sign in with another Google account.
+- Experimental: with `GEMINI_SIDEKICK_ASK_USER=1`, a background task asks you before the server denies an operation, through an elicitation of its MCP task, and you allow it once or deny it.
+- The status of a background task says what Gemini is doing and how many tool calls it made.
 - `gemini-sidekick doctor --help`, and clearer `doctor` messages for a missing value, an `agy` path that doesn't exist, and each sign-in method.
 
 ### Changed
@@ -26,6 +37,9 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - The sign-in error no longer mentions a link: Antigravity opens the browser itself and doesn't report one.
 - The workflows use `actions/upload-artifact` and `actions/download-artifact` v7, which run on Node.js 24.
 - Below `full-access`, the files of Antigravity that the agent may read outside the working directory are now only the server's own data directory and `~/.gemini/config`, and it may write only in the data directory, never to its `settings.json`. Before, the exception covered every folder named `.gemini`.
+- A follow-up to a session that the server resumed after a restart uses the model and the thinking level that the session had, unless the call names others. Before, it used Antigravity's defaults.
+- The server asks Antigravity to release a session that no task used for 30 minutes (`GEMINI_SIDEKICK_SESSION_IDLE`). A follow-up resumes it.
+- The report of a very long answer keeps its start and its end. Before, it kept only the end.
 - The server keeps the last 200 tasks. Before, the list grew for as long as the server ran.
 - The server stops `agy` when it receives SIGTERM, SIGINT, or SIGHUP on macOS and Linux.
 - The description of `gemini_delegate` asks Claude to confirm with the user before it raises the permission level.
@@ -46,6 +60,7 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - On Windows, a read-only command with `%NAME%` in any argument is denied, because `cmd` expands it. Before, the check looked only at arguments that it took for paths.
 - A group of short options with a letter that the check doesn't know, and `Sort-Object` with a parameter outside a short list, are denied instead of accepted.
 - A follow-up sent while the previous task of the session was still stopping could start a second turn in the same session. The server now waits a few seconds for the first to end, and otherwise refuses the follow-up.
+- A start of the agent that failed halfway, for example on a timeout, left the `agy` process running until the server exited.
 - The plugin's launcher finds the Windows executable from Git Bash, MSYS2, and Cygwin.
 - A damaged session list is set aside as `.bad` instead of stopping the server from saving sessions.
 

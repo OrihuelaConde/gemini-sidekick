@@ -1,11 +1,11 @@
 # Gemini Sidekick
 
-Lets Claude delegate tasks to Google Gemini. The plugin carries the Gemini Sidekick MCP server, which runs each task in the official Antigravity CLI on your own computer, and two skills that tell Claude how to use it.
+Lets Claude delegate tasks to Google Gemini. The plugin carries the Gemini Sidekick MCP server, which runs each task in the official Antigravity CLI on your own computer, and three skills that tell Claude how to use it.
 
 ## What the plugin does
 
 - **MCP server.** The `gemini` server adds four tools: `gemini_delegate`, `gemini_task_status`, `gemini_task_cancel`, and `gemini_status`. It is a native executable, included for Windows, macOS, and Linux. It starts the Antigravity CLI (`agy acp`) that is installed on your computer and passes each task to it.
-- **Skills.** `/gemini-sidekick:delegate` hands a task to Gemini, and `/gemini-sidekick:review` asks for a read-only code review. The skills tell Claude how to brief Gemini, which doesn't see your conversation, and which permission level to choose. Claude asks you before it lets Gemini change files or run commands.
+- **Skills.** `/gemini-sidekick:delegate` hands a task to Gemini, `/gemini-sidekick:review` asks for a read-only code review, and `/gemini-sidekick:second-opinion` asks Gemini to challenge a plan before Claude acts on it. The skills tell Claude how to brief Gemini, which doesn't see your conversation, and which permission level to choose. Claude asks you before it lets Gemini change files or run commands.
 
 ## Install
 

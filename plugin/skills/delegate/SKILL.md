@@ -29,14 +29,23 @@ Pass the narrowest `permission` that fits the task:
 | Level | Gemini can | Use for |
 |---|---|---|
 | `read-only` | Read and search files, fetch web pages, and run commands that only read, such as `ls`, `grep`, and `git diff` | Reviews, research, questions, plans |
-| `accept-edits` | Also create, edit, and delete files | Implementation without running builds or tests |
+| `accept-edits` | Also create, edit, and delete files, and run the commands in `allowCommands` | Implementation, with the build or test commands that the user approved |
 | `full-access` | Also run any shell command, and read files outside `cwd` | Tasks that must build, test, or run tools |
 
-Below `full-access`, Gemini only reads inside `cwd`. If the task is about another folder, set `cwd` to that folder instead of raising the level.
+Below `full-access`, Gemini only reads inside `cwd`. If the task is about another folder, set `cwd` to that folder instead of raising the level. If it also needs to look at other folders, such as a sibling repository, name them in `additionalDirectories`: Gemini can read them, but not change them.
+
+At `accept-edits`, Gemini can't build or test what it writes unless you pass the commands in `allowCommands`, for example `["dotnet test"]`. Each one runs only exactly as written. Such a command runs the code that Gemini just wrote, so pass only commands that the user approved for this task.
+
+Pass `worktree: true` only when the user asks for Gemini to work in a git worktree. Gemini then edits a separate checkout on a new branch, and the result says how to take or discard the changes.
 
 Before you use `accept-edits` or `full-access`, confirm that the user asked for Gemini to change files or run commands.
 
 For a hard problem, pass a higher `thinking` level, such as `high`. For a quick lookup, pass `low`. `gemini_status` lists the models, and a result that rejects a level lists the available ones.
+
+## Give Gemini what it needs
+
+- **Images and files.** To show Gemini a screenshot, a mockup, or a diagram, pass the paths in `images`. To hand it the few files that the task is about, such as a diff, a log, or a spec, pass the paths in `files`. The server reads them, so they don't use your context, and Gemini has them without a tool call. Don't paste a long file into the task.
+- **An earlier conversation.** A follow-up with `sessionId` continues a session. With `fork: true`, the task runs in a new session that starts from what Gemini learned in that one, and the original stays as it was. Use forks to explore alternatives in parallel after a shared investigation.
 
 ## Run and report
 
@@ -51,6 +60,7 @@ A task takes from half a minute to several minutes. Run it in the background, as
 5. If the result starts with a warning that Gemini went beyond the permission level, tell the user at once which files changed or which commands ran. The server stopped the task. Don't retry before the user has reviewed the changes.
 6. Treat Gemini's output as a colleague's report, not as ground truth. Verify claims that matter, and review any file changes before you build on them.
 7. To ask a follow-up that needs Gemini's earlier context, call `gemini_delegate` again with the `sessionId` from the result.
+8. The report shortens a very long answer and lists only the names of the changed files. When you need more, call `gemini_task_status` with `part: "output"`, `"tools"`, or `"diff"`. Don't fetch them by default: they can be long.
 
 If a call fails, run `gemini_status` and relay its diagnosis. If the Antigravity CLI isn't found, the user must install it from the [Antigravity quickstart](https://antigravity.google/docs/getting-started?tab=cli). A sign-in error means the user must complete the Google sign-in in the browser window that Antigravity opens, then retry.
 

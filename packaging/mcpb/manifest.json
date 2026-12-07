@@ -32,6 +32,7 @@
         "GEMINI_SIDEKICK_AGY_PATH": "${user_config.agy_path}",
         "GEMINI_SIDEKICK_DEFAULT_PERMISSION": "${user_config.default_permission}",
         "GEMINI_SIDEKICK_DEFAULT_MODEL": "${user_config.default_model}",
+        "GEMINI_SIDEKICK_DEFAULT_THINKING": "${user_config.default_thinking}",
         "GEMINI_SIDEKICK_API_KEY": "${user_config.api_key}"
       }
     }
@@ -82,8 +83,16 @@
       "description": "Leave it empty to use the model selected in Antigravity, or enter a model name such as \"gemini-4-neon-high\".",
       "required": false,
       "default": ""
+    },
+    "default_thinking": {
+      "type": "string",
+      "title": "Default thinking level",
+      "description": "Leave it empty to use the level selected in Antigravity, or enter how much the model reasons by default: \"low\", \"medium\", \"high\", or \"xhigh\".",
+      "required": false,
+      "default": ""
     }
   },
+  "prompts_generated": true,
   "compatibility": {
     "platforms": [
       "win32"

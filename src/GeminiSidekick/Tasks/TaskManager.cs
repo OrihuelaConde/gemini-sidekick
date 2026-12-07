@@ -83,6 +83,8 @@ public sealed class TaskManager
 
         // What the session used before, selected again without a remark if the agent no longer offers it.
         bool quietModel = false, quietThinking = false;
+        List<string> attached = [];
+        List<JsonObject>? attachments = null;
 
         if (request.SessionId is { } sessionId)
         {
@@ -145,12 +147,20 @@ public sealed class TaskManager
             PermissionLevel initial = request.Permission ?? _settings.DefaultPermission;
             IReadOnlyList<string> directories = ResolveAdditional(request.AdditionalDirectories ?? [], directory);
             WorktreeInfo? worktree = null;
+            if (request.Worktree && initial == PermissionLevel.ReadOnly)
+            {
+                throw new TaskRequestException("worktree needs the accept-edits or full-access level, because a read-only task changes no files.");
+            }
+
+            // Check everything that can be wrong with the request before the session and the worktree
+            // exist, so that a refused request leaves nothing behind. The attachments are read from the
+            // folder that the caller named, also when the task then works in a worktree.
+            ResolveCommands(request.AllowCommands ?? [], initial, []);
+            await _client.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            attachments = Attachments.Build(request, directory, directories, initial, _client.AcceptsImages, _client.AcceptsEmbeddedContext, attached);
+
             if (request.Worktree)
             {
-                if (initial == PermissionLevel.ReadOnly)
-                {
-                    throw new TaskRequestException("worktree needs the accept-edits or full-access level, because a read-only task changes no files.");
-                }
 
                 worktree = await Worktree.CreateAsync(directory, _settings.StateDirectory, cancellationToken).ConfigureAwait(false);
                 directory = worktree.WorkingDirectory;
@@ -252,8 +262,7 @@ public sealed class TaskManager
             notes.Add($"Permission enforcement is off. {Settings.EnforcementOffReason}");
         }
 
-        List<string> attached = [];
-        List<JsonObject> attachments = Attachments.Build(request, session.WorkingDirectory, session.AdditionalDirectories, session.Permission.Value, _client.AcceptsImages, _client.AcceptsEmbeddedContext, attached);
+        attachments ??= Attachments.Build(request, session.WorkingDirectory, session.AdditionalDirectories, session.Permission.Value, _client.AcceptsImages, _client.AcceptsEmbeddedContext, attached);
 
         // State the level in every prompt as well: a follow-up can change the level of a session, and
         // agents other than Antigravity don't take system instructions.
