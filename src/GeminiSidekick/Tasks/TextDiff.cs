@@ -106,7 +106,7 @@ public static class TextDiff
 
         List<(char, string)> script = [.. before.Take(prefix).Select(line => (' ', line))];
         int n = before.Length - prefix - suffix, m = after.Length - prefix - suffix;
-        if ((long)n * m > MaxCells)
+        if ((long)(n + 1) * (m + 1) > MaxCells)
         {
             script.AddRange(before.Skip(prefix).Take(n).Select(line => ('-', line)));
             script.AddRange(after.Skip(prefix).Take(m).Select(line => ('+', line)));

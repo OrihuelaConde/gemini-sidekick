@@ -448,6 +448,14 @@ public static partial class PermissionPolicy
             return CommandVerdict.Rejected($"'{name}' needs exactly one folder inside the working directory. Without one, or with - or +, it goes to the home directory or to a previous folder", outside: true);
         }
 
+        // Relative paths are checked against the working directory of the task, so a command must not move
+        // to another directory that the task can read: from there, a relative path names something else.
+        if (name is "cd" or "set-location" or "pushd" or "push-location" or "chdir" or "sl"
+            && arguments.Select(argument => argument.Text).FirstOrDefault(folder => !folder.StartsWith('-') && !IsInside(folder, workingDirectory)) is { } away)
+        {
+            return CommandVerdict.Rejected($"'{name}' can only go to a folder inside the working directory, and '{away}' isn't one. Name the files there with absolute paths instead", outside: true);
+        }
+
         for (int i = 0; i < arguments.Count; i++)
         {
             string token = arguments[i].Text;

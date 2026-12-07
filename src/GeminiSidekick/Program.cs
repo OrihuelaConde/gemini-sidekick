@@ -120,11 +120,12 @@ public static class Program
         await using var client = new AcpClient(settings);
         try
         {
-            await client.LogoutAsync(CancellationToken.None).ConfigureAwait(false);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            await client.LogoutAsync(timeout.Token).ConfigureAwait(false);
             Console.WriteLine("Signed out. The next task opens the browser for the Google sign-in.");
             return 0;
         }
-        catch (Exception ex) when (ex is FileNotFoundException or TimeoutException or IOException or NotSupportedException or JsonRpc.JsonRpcException or AuthenticationRequiredException)
+        catch (Exception ex) when (ex is FileNotFoundException or TimeoutException or OperationCanceledException or IOException or NotSupportedException or JsonRpc.JsonRpcException or AuthenticationRequiredException)
         {
             Console.Error.WriteLine($"Could not sign out: {Secrets.Redact(ex.Message)}");
             return 1;

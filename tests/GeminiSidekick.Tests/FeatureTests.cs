@@ -130,6 +130,143 @@ public sealed class FeatureTests
     }
 
     [Fact]
+    public async Task RefusesAttachmentsThatALinkTakesOutside()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // Creating a symbolic link on Windows needs a privilege that test runs don't have.
+            return;
+        }
+
+        string cwd = NewFolder("link"), other = NewFolder("target");
+        File.WriteAllText(Path.Combine(other, "secret.txt"), "secret");
+        Directory.CreateSymbolicLink(Path.Combine(cwd, "docs"), other);
+        File.CreateSymbolicLink(Path.Combine(cwd, "alias.txt"), Path.Combine(other, "secret.txt"));
+        Directory.CreateDirectory(Path.Combine(cwd, "real"));
+        File.WriteAllText(Path.Combine(cwd, "real", "ok.txt"), "fine");
+        Directory.CreateSymbolicLink(Path.Combine(cwd, "inside"), Path.Combine(cwd, "real"));
+        await using McpHarness mcp = await McpHarness.StartAsync(Modern);
+
+        foreach (string path in new[] { "docs/secret.txt", "alias.txt" })
+        {
+            JsonObject arguments = Task("look", cwd);
+            arguments["files"] = List(path);
+            (string text, bool isError) = await mcp.CallAsync("gemini_delegate", arguments);
+            Assert.True(isError, path);
+            Assert.Contains("outside the working directory", text);
+        }
+
+        // A link that stays inside is fine.
+        JsonObject inside = Task("BLOCKS", cwd);
+        inside["files"] = List("inside/ok.txt");
+        (string kept, bool keptError) = await mcp.CallAsync("gemini_delegate", inside);
+        Assert.False(keptError, kept);
+
+        // A link to a broad folder is as broad as the folder.
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (home.Length > 0 && Directory.Exists(home))
+        {
+            Directory.CreateSymbolicLink(Path.Combine(other, "everything"), home);
+            JsonObject arguments = Task("x", cwd);
+            arguments["additionalDirectories"] = List(Path.Combine(other, "everything"));
+            (string broad, bool broadError) = await mcp.CallAsync("gemini_delegate", arguments);
+            Assert.True(broadError);
+            Assert.Contains("too broad", broad);
+        }
+    }
+
+    [Fact]
+    public async Task RefusesEmptyAttachments()
+    {
+        string cwd = NewFolder("empty");
+        File.WriteAllText(Path.Combine(cwd, "empty.txt"), "");
+        await using McpHarness mcp = await McpHarness.StartAsync(Modern);
+        JsonObject arguments = Task("look", cwd);
+        arguments["files"] = List("empty.txt");
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", arguments);
+        Assert.True(isError);
+        Assert.Contains("is empty", text);
+    }
+
+    [Fact]
+    public async Task RunsCommandsOnlyInTheWorkingDirectory()
+    {
+        string cwd = NewFolder("where"), extra = NewFolder("elsewhere");
+        Directory.CreateDirectory(Path.Combine(cwd, "sub"));
+        await using McpHarness mcp = await McpHarness.StartAsync(Modern);
+
+        // A read-only command can run in the working directory or below it, and nowhere else.
+        JsonObject arguments = Task($"IN[{extra}] CMD[cat a.txt]", cwd);
+        arguments["additionalDirectories"] = List(extra);
+        (string away, _) = await mcp.CallAsync("gemini_delegate", arguments);
+        Assert.Contains("The command was rejected.", away);
+        Assert.Contains("outside the working directory", away);
+
+        Assert.Contains("The command ran.", (await mcp.CallAsync("gemini_delegate", Task($"IN[{Path.Combine(cwd, "sub")}] CMD[cat a.txt]", cwd))).Text);
+        Assert.Contains("The command ran.", (await mcp.CallAsync("gemini_delegate", Task($"IN[{cwd}] CMD[cat a.txt]", cwd))).Text);
+
+        // An approved command runs only in the working directory itself.
+        arguments = Task($"IN[{Path.Combine(cwd, "sub")}] CMD[dotnet test]", cwd, "accept-edits");
+        arguments["allowCommands"] = List("dotnet test");
+        Assert.Contains("The command was rejected.", (await mcp.CallAsync("gemini_delegate", arguments)).Text);
+
+        arguments = Task($"IN[{cwd}] CMD[dotnet test]", cwd, "accept-edits");
+        arguments["allowCommands"] = List("dotnet test");
+        Assert.Contains("The command ran.", (await mcp.CallAsync("gemini_delegate", arguments)).Text);
+
+        // From an additional directory, a relative path would name something else than what the check saw.
+        Assert.False(PermissionPolicy.CheckCommand("cd /work/extra && cat ../repo2/secret.txt", "/work/repo", ["/work/extra"]).Allowed);
+        Assert.False(PermissionPolicy.CheckCommand("cd /work/extra && git show HEAD:secret.txt", "/work/repo", ["/work/extra"]).Allowed);
+        Assert.False(PermissionPolicy.CheckCommand(@"Set-Location C:\work\extra; Get-Content a.txt", @"C:\work\repo", [@"C:\work\extra"]).Allowed);
+        Assert.True(PermissionPolicy.CheckCommand("cd src && cat a.txt", "/work/repo", ["/work/extra"]).Allowed);
+    }
+
+    [Fact]
+    public async Task ARefusedFollowUpLeavesTheSessionAsItWas()
+    {
+        string cwd = NewFolder("refused");
+        await using McpHarness mcp = await McpHarness.StartAsync(Modern);
+        await mcp.CallAsync("gemini_delegate", Task("first", cwd));
+
+        // The request raises the level and is then refused for its attachment.
+        var bad = new JsonObject { ["task"] = "EDIT", ["sessionId"] = "sess-1", ["permission"] = "accept-edits", ["files"] = List("missing.txt") };
+        (string refused, bool isError) = await mcp.CallAsync("gemini_delegate", bad);
+        Assert.True(isError);
+        Assert.Contains("doesn't exist", refused);
+
+        (string after, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "EDIT", ["sessionId"] = "sess-1" });
+        Assert.Contains("The edit was rejected.", after);
+
+        // A refused fork creates no session.
+        bad["fork"] = true;
+        Assert.True((await mcp.CallAsync("gemini_delegate", bad)).IsError);
+        (string next, _) = await mcp.CallAsync("gemini_delegate", Task("another", cwd));
+        Assert.Contains("Session: sess-2", next);
+    }
+
+    [Theory]
+    [InlineData("echo $(whoami)")]
+    [InlineData("pwsh -c { rm x }")]
+    [InlineData("dotnet\u00A0test")]
+    [InlineData("dotnet test \u201Cx\u201D")]
+    public async Task RefusesApprovedCommandsThatAreNotPlain(string command)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync(Modern);
+        JsonObject arguments = Task("x", NewFolder("plain"), "accept-edits");
+        arguments["allowCommands"] = List(command);
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", arguments);
+        Assert.True(isError);
+        Assert.Contains("one plain command line", text);
+    }
+
+    [Fact]
+    public void KeepsTheSpacesInsideQuotesOfACommand()
+    {
+        Assert.Equal("git commit -m \"a  b\"", PermissionPolicy.NormalizeCommand("  git   commit -m \"a  b\" "));
+        Assert.NotEqual(PermissionPolicy.NormalizeCommand("echo \"a b\""), PermissionPolicy.NormalizeCommand("echo \"a  b\""));
+    }
+
+    [Fact]
     public async Task ReadsInAdditionalDirectoriesAndNowhereElse()
     {
         string cwd = NewFolder("main"), extra = NewFolder("extra"), other = NewFolder("other");

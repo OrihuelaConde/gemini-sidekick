@@ -74,8 +74,8 @@ public static partial class PermissionPolicy
             return false;
         }
 
-        // A drive letter means Windows, where names don't distinguish case.
-        StringComparison comparison = root.Count > 0 && root[0].EndsWith(':') ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        // A drive letter means Windows, where names don't distinguish case. The usual macOS volume doesn't either.
+        StringComparison comparison = (root.Count > 0 && root[0].EndsWith(':')) || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         for (int i = 0; i < root.Count; i++)
         {
             if (!string.Equals(root[i], target[i], comparison))
@@ -85,6 +85,36 @@ public static partial class PermissionPolicy
         }
 
         return true;
+    }
+
+    /// <summary>Resolves the symbolic links and junctions in every part of a path.</summary>
+    /// <param name="path">An absolute path on this computer.</param>
+    /// <returns>The path of the place that <paramref name="path"/> names.</returns>
+    /// <exception cref="IOException">A link can't be read, or the links form a loop.</exception>
+    public static string RealPath(string path) => RealPath(path, 0);
+
+    private static string RealPath(string path, int depth)
+    {
+        if (depth > 16)
+        {
+            throw new IOException($"Too many levels of links in '{path}'.");
+        }
+
+        string full = Path.GetFullPath(path);
+        string root = Path.GetPathRoot(full) ?? "";
+        string current = root;
+        foreach (string part in full[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, part);
+            FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
+            if (info.Exists && info.LinkTarget is not null)
+            {
+                FileSystemInfo target = info.ResolveLinkTarget(returnFinalTarget: true) ?? throw new IOException($"The link '{current}' can't be read.");
+                current = RealPath(target.FullName, depth + 1);
+            }
+        }
+
+        return current;
     }
 
     private static List<string>? Normalize(string path, List<string>? relativeTo)
@@ -199,9 +229,37 @@ public static partial class PermissionPolicy
 
     /// <summary>Normalizes a command line for the comparison with the commands that the user approved.</summary>
     /// <param name="commandLine">The command line.</param>
-    /// <returns>The line without leading, trailing, or repeated spaces.</returns>
-    public static string NormalizeCommand(string commandLine) =>
-        string.Join(' ', commandLine.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries));
+    /// <returns>The line without leading or trailing spaces, and without repeated spaces outside quotes.</returns>
+    public static string NormalizeCommand(string commandLine)
+    {
+        // Spaces inside quotes are part of an argument, so they stay as they are.
+        var text = new System.Text.StringBuilder();
+        char quote = '\0';
+        foreach (char c in commandLine.Trim())
+        {
+            if (quote != '\0')
+            {
+                quote = c == quote ? '\0' : quote;
+            }
+            else if (c is '"' or '\'')
+            {
+                quote = c;
+            }
+            else if (c is ' ' or '\t')
+            {
+                if (text.Length == 0 || text[^1] != ' ')
+                {
+                    text.Append(' ');
+                }
+
+                continue;
+            }
+
+            text.Append(c);
+        }
+
+        return text.ToString();
+    }
 
     /// <summary>States the forms of shell command that <see cref="CheckCommand"/> accepts, for the agent.</summary>
     private const string CommandRules =

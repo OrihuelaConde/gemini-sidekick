@@ -124,8 +124,18 @@ public sealed partial class DelegatedTask
         var answer = new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
         {
-            if (State != TaskState.Running || _cancelRequested || _asked >= MaxQuestions)
+            if (State != TaskState.Running || _cancelRequested)
             {
+                return null;
+            }
+
+            if (_asked >= MaxQuestions)
+            {
+                if (_asked++ == MaxQuestions)
+                {
+                    AddNote($"Gemini Sidekick asks the user about at most {MaxQuestions} operations per task, so it denies the rest without asking.");
+                }
+
                 return null;
             }
 
@@ -134,9 +144,10 @@ public sealed partial class DelegatedTask
             _activity = "Waiting for the user's answer";
         }
 
+        using var timer = new CancellationTokenSource();
         try
         {
-            Task finished = await Task.WhenAny(answer.Task, Task.Delay(wait)).ConfigureAwait(false);
+            Task finished = await Task.WhenAny(answer.Task, Task.Delay(wait, timer.Token)).ConfigureAwait(false);
             if (finished != answer.Task)
             {
                 AddNote($"Gemini Sidekick asked the user about an operation and got no answer in {FormatElapsed(wait)}, so it denied the operation.");
@@ -149,8 +160,9 @@ public sealed partial class DelegatedTask
         {
             lock (_gate)
             {
+                timer.Cancel();
                 _questions.Remove(key);
-                if (State == TaskState.Running)
+                if (State == TaskState.Running && _questions.Count == 0)
                 {
                     _activity = "Working";
                 }
@@ -188,6 +200,8 @@ public sealed partial class DelegatedTask
         {
             answer.TrySetResult(null);
         }
+
+        _questions.Clear();
     }
 
     /// <summary>Gets the git worktree that the task works in, if it has one.</summary>

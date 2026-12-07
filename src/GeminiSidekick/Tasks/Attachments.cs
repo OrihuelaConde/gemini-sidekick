@@ -110,20 +110,38 @@ public static class Attachments
     {
         try
         {
+            // A pipe or a device has no length, and reading one could wait forever.
             long length = new FileInfo(path).Length;
-            if (length > limit)
+            if (length == 0)
             {
-                throw new TaskRequestException($"The {kind} '{given}' has {Size(length)}, and the limit is {Size(limit)}."
+                throw new TaskRequestException($"The {kind} '{given}' is empty, or isn't a regular file.");
+            }
+
+            // Read one byte beyond the limit at most, in case the file grows after the check.
+            byte[] buffer = new byte[(int)Math.Min(length, limit) + 1];
+            int read;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+            }
+
+            if (length > limit || read > limit)
+            {
+                throw new TaskRequestException($"The {kind} '{given}' has {Size(Math.Max(length, read))}, and the limit is {Size(limit)}."
                     + (kind == "file" ? " Name the path in the task instead, so that Gemini reads the parts it needs." : ""));
             }
 
-            return File.ReadAllBytes(path);
+            return buffer[..read];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw new TaskRequestException($"Could not read the {kind} '{given}': {ex.Message}");
         }
     }
+
+    private static TaskRequestException Outside(string kind, string path) => new(
+        $"The {kind} '{path}' is outside the working directory, and what the task attaches goes to Google like what Gemini reads. "
+        + "Set cwd to its folder, add the folder to additionalDirectories, or use full-access if the user agrees.");
 
     private static string Resolve(string given, string kind, string workingDirectory, IReadOnlyList<string> additionalDirectories, PermissionLevel permission)
     {
@@ -144,24 +162,28 @@ public static class Attachments
 
         if (permission != PermissionLevel.FullAccess)
         {
-            // A link inside the working directory can point anywhere, so the file that it names counts too.
-            string target = path;
+            // A link in any part of the path can point anywhere, so the place that the path leads to counts
+            // too. A link that can't be read counts as outside.
+            string target;
+            string[] roots;
             try
             {
-                target = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+                target = PermissionPolicy.RealPath(path);
+                roots = [.. additionalDirectories.Prepend(workingDirectory).Select(PermissionPolicy.RealPath)];
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                throw new TaskRequestException($"Could not check where the {kind} '{given}' is: {ex.Message}");
             }
 
-            foreach (string candidate in new[] { path, target })
+            if (!PermissionPolicy.IsInside(path, workingDirectory) && !additionalDirectories.Any(directory => PermissionPolicy.IsInside(path, directory)))
             {
-                if (!PermissionPolicy.IsInside(candidate, workingDirectory) && !additionalDirectories.Any(directory => PermissionPolicy.IsInside(candidate, directory)))
-                {
-                    throw new TaskRequestException(
-                        $"The {kind} '{candidate}' is outside the working directory, and what the task attaches goes to Google like what Gemini reads. "
-                        + "Set cwd to its folder, add the folder to additionalDirectories, or use full-access if the user agrees.");
-                }
+                throw Outside(kind, path);
+            }
+
+            if (!roots.Any(root => PermissionPolicy.IsInside(target, root)))
+            {
+                throw Outside(kind, target);
             }
         }
 

@@ -32,7 +32,7 @@ public static class Worktree
 
         string suffix = $"{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..4]}";
         string branch = $"gemini-sidekick/{suffix}";
-        string path = System.IO.Path.Combine(stateDirectory ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "gemini-sidekick"), "worktrees", $"{System.IO.Path.GetFileName(repository)}-{suffix}");
+        string path = System.IO.Path.GetFullPath(System.IO.Path.Combine(stateDirectory ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "gemini-sidekick"), "worktrees", $"{System.IO.Path.GetFileName(repository)}-{suffix}"));
         try
         {
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
@@ -42,15 +42,17 @@ public static class Worktree
             throw new TaskRequestException($"Could not create the folder for the worktree '{path}': {ex.Message}");
         }
 
-        (code, _, error) = await GitAsync(repository, ["worktree", "add", "-b", branch, path, "HEAD"], cancellationToken).ConfigureAwait(false);
+        (code, _, error) = await GitAsync(repository, ["worktree", "add", "-b", branch, "--", path, "HEAD"], cancellationToken).ConfigureAwait(false);
         if (code != 0)
         {
             throw new TaskRequestException($"git couldn't create the worktree ({Brief(error)}). A repository without commits has nothing to branch from.");
         }
 
-        string relative = System.IO.Path.GetRelativePath(repository, System.IO.Path.GetFullPath(directory));
-        string workingDirectory = relative is "." or "" || relative.StartsWith("..", StringComparison.Ordinal) ? path : System.IO.Path.Combine(path, relative);
-        if (!Directory.Exists(workingDirectory))
+        // Git knows where the folder is in the repository, also when the caller reached it through a link.
+        (code, string prefix, _) = await GitAsync(directory, ["rev-parse", "--show-prefix"], cancellationToken).ConfigureAwait(false);
+        string relative = code == 0 ? prefix.Trim().TrimEnd('/') : "";
+        string workingDirectory = relative.Length == 0 ? path : System.IO.Path.GetFullPath(System.IO.Path.Combine(path, relative));
+        if (!PermissionPolicy.IsInside(workingDirectory, path) || !Directory.Exists(workingDirectory))
         {
             // The folder holds only files that git doesn't track, so the worktree doesn't have it.
             workingDirectory = path;
@@ -73,6 +75,22 @@ public static class Worktree
         catch (Exception ex) when (ex is TaskRequestException or OperationCanceledException)
         {
             return null;
+        }
+    }
+
+    /// <summary>Removes a worktree and its branch, when nothing came to use them.</summary>
+    /// <param name="worktree">The worktree.</param>
+    /// <returns>A task that completes when git has answered. A failure only leaves the worktree behind.</returns>
+    public static async Task RemoveAsync(WorktreeInfo worktree)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        try
+        {
+            await GitAsync(worktree.Repository, ["worktree", "remove", "--force", "--", worktree.Path], timeout.Token).ConfigureAwait(false);
+            await GitAsync(worktree.Repository, ["branch", "-D", "--", worktree.Branch], timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TaskRequestException or OperationCanceledException)
+        {
         }
     }
 
@@ -114,8 +132,9 @@ public static class Worktree
         using (process)
         {
             process.StandardInput.Close();
-            Task<string> output = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            Task<string> error = process.StandardError.ReadToEndAsync(cancellationToken);
+            // The reads end when the process does, or when it is killed below, so they take no token of their own.
+            Task<string> output = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            Task<string> error = process.StandardError.ReadToEndAsync(CancellationToken.None);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             try

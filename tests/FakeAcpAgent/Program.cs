@@ -10,6 +10,7 @@
 //
 // The prompt text selects the behavior of a turn:
 //   EDIT   asks permission for a file edit, then reports the outcome.
+//   IN[folder] CMD[line] asks permission for the command line, to run in the folder.
 //   RUN    asks permission for a shell command without declaring a tool kind.
 //   CMD[x] asks permission to run the shell command x, with the command line in rawInput as Antigravity sends it.
 //   READ[x] asks permission to read the file x, with the path in locations as Antigravity sends it.
@@ -75,6 +76,7 @@ var modes = new ConcurrentDictionary<string, string>();
 var levels = new ConcurrentDictionary<string, string>();
 var stubborn = new ConcurrentDictionary<string, string>();
 var directories = new ConcurrentDictionary<string, string>();
+string? commandFolder = null;
 var extraDirectories = new ConcurrentDictionary<string, string>();
 var histories = new ConcurrentDictionary<string, List<string>>();
 int attempts = 0;
@@ -402,7 +404,12 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
         if (commandStart >= 0)
         {
             string commandLine = text[(commandStart + 4)..text.LastIndexOf(']')];
+
+            // IN[folder] before CMD[...] runs the command in another folder.
+            int folderStart = text.IndexOf("IN[", StringComparison.Ordinal);
+            commandFolder = folderStart >= 0 && folderStart < commandStart ? text[(folderStart + 3)..text.IndexOf(']', folderStart)] : null;
             bool allowed = await AskAsync(sessionId, "call-cmd", commandLine, "execute", null, commandLine);
+            commandFolder = null;
             Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
         }
 
@@ -607,6 +614,10 @@ async Task<bool> AskAsync(string sessionId, string toolCallId, string title, str
             requested["name"] = "run_command";
             requested["kind"] = "execute";
             requested["rawInput"] = new JsonObject { ["CommandLine"] = commandLine };
+            if (commandFolder is not null)
+            {
+                requested["rawInput"]!["Cwd"] = commandFolder;
+            }
         }
 
         request["toolCall"] = requested;

@@ -56,7 +56,11 @@ public sealed class TaskManager
     /// <exception cref="TaskRequestException">The request doesn't describe a valid task.</exception>
     public async Task<DelegatedTask> StartAsync(TaskRequest request, CancellationToken cancellationToken)
     {
-        _ = Task.Run(CloseIdleSessionsAsync, CancellationToken.None);
+        if (Interlocked.Exchange(ref _sweeping, 1) == 0)
+        {
+            _ = Task.Run(CloseIdleSessionsAsync, CancellationToken.None);
+        }
+
         if (request.SessionId is null)
         {
             return await StartCoreAsync(request, cancellationToken).ConfigureAwait(false);
@@ -73,6 +77,9 @@ public sealed class TaskManager
         }
     }
 
+    // 1 while a sweep of the idle sessions runs or waits, so that the calls don't queue one sweep each.
+    private int _sweeping;
+
     private async Task<DelegatedTask> StartCoreAsync(TaskRequest request, CancellationToken cancellationToken)
     {
         Session session;
@@ -84,7 +91,7 @@ public sealed class TaskManager
         // What the session used before, selected again without a remark if the agent no longer offers it.
         bool quietModel = false, quietThinking = false;
         List<string> attached = [];
-        List<JsonObject>? attachments = null;
+        List<JsonObject> attachments;
 
         if (request.SessionId is { } sessionId)
         {
@@ -110,20 +117,33 @@ public sealed class TaskManager
             if (session.Turn is { IsCompleted: false } turn)
             {
                 await Task.WhenAny(turn, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken)).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!turn.IsCompleted)
                 {
                     throw new TaskRequestException($"Session '{sessionId}' is still stopping its previous task. Try again in a few seconds, or omit sessionId to start a new conversation.");
                 }
             }
 
+            IReadOnlyList<string> readable = session.AdditionalDirectories;
+            if (request.AdditionalDirectories is { } wanted)
+            {
+                readable = ResolveAdditional(wanted, session.WorkingDirectory);
+                if (!request.Fork && !SameList(readable, session.AdditionalDirectories))
+                {
+                    throw new TaskRequestException("additionalDirectories applies when a session starts. To give this conversation other directories, pass fork: true with them, or omit sessionId to start a new conversation.");
+                }
+            }
+
+            // Check the rest of the request before the fork exists and before the session changes, so that a
+            // refused request leaves the session as it was.
+            PermissionLevel next = request.Permission ?? session.Permission ?? _settings.DefaultPermission;
+            ResolveCommands(request.AllowCommands ?? [], next, []);
+            attachments = Attachments.Build(request, session.WorkingDirectory, readable, next, _client.AcceptsImages, _client.AcceptsEmbeddedContext, attached);
+
             if (request.Fork)
             {
-                session = await ForkAsync(session, request, notes, cancellationToken).ConfigureAwait(false);
+                session = await ForkAsync(session, readable, notes, cancellationToken).ConfigureAwait(false);
                 resumed = true;
-            }
-            else if (request.AdditionalDirectories is { } wanted && !SameList(ResolveAdditional(wanted, session.WorkingDirectory), session.AdditionalDirectories))
-            {
-                throw new TaskRequestException("additionalDirectories applies when a session starts. To give this conversation other directories, pass fork: true with them, or omit sessionId to start a new conversation.");
             }
 
             // A resumed or forked session starts with the agent's defaults, so select again what the
@@ -166,7 +186,18 @@ public sealed class TaskManager
                 directory = worktree.WorkingDirectory;
             }
 
-            JsonObject info = await _client.NewSessionAsync(directory, PermissionPolicy.Instructions(initial), directories, cancellationToken).ConfigureAwait(false);
+            JsonObject info;
+            try
+            {
+                info = await _client.NewSessionAsync(directory, PermissionPolicy.Instructions(initial), directories, cancellationToken).ConfigureAwait(false);
+            }
+            catch when (worktree is not null)
+            {
+                // Without a session, nothing would ever use the worktree.
+                await Worktree.RemoveAsync(worktree).ConfigureAwait(false);
+                throw;
+            }
+
             session = new Session(info.Str("sessionId")!, directory, info) { AdditionalDirectories = directories, Worktree = worktree };
             _sessions[session.Id] = session;
             Remember(info);
@@ -261,8 +292,6 @@ public sealed class TaskManager
         {
             notes.Add($"Permission enforcement is off. {Settings.EnforcementOffReason}");
         }
-
-        attachments ??= Attachments.Build(request, session.WorkingDirectory, session.AdditionalDirectories, session.Permission.Value, _client.AcceptsImages, _client.AcceptsEmbeddedContext, attached);
 
         // State the level in every prompt as well: a follow-up can change the level of a session, and
         // agents other than Antigravity don't take system instructions.
@@ -361,6 +390,7 @@ public sealed class TaskManager
     {
         if (!_client.CanCloseSessions || !_client.CanResumeSessions || _settings.StateDirectory is null)
         {
+            Volatile.Write(ref _sweeping, 0);
             return;
         }
 
@@ -368,6 +398,7 @@ public sealed class TaskManager
         await _followUpGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            Volatile.Write(ref _sweeping, 0);
             DateTime limit = DateTime.UtcNow - _settings.SessionIdle;
             foreach (Session session in _sessions.Values.Where(s => s.LastUsed < limit && s.Current is not { State: TaskState.Running } && s.Turn is not { IsCompleted: false }).ToList())
             {
@@ -386,9 +417,8 @@ public sealed class TaskManager
         }
     }
 
-    private async Task<Session> ForkAsync(Session parent, TaskRequest request, List<string> notes, CancellationToken cancellationToken)
+    private async Task<Session> ForkAsync(Session parent, IReadOnlyList<string> directories, List<string> notes, CancellationToken cancellationToken)
     {
-        IReadOnlyList<string> directories = request.AdditionalDirectories is { } wanted ? ResolveAdditional(wanted, parent.WorkingDirectory) : parent.AdditionalDirectories;
         JsonObject info;
         try
         {
@@ -442,12 +472,19 @@ public sealed class TaskManager
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         foreach (string item in given)
         {
-            string directory;
+            // A network or device path, such as \\server\share or \\?\C:\, doesn't compare like a local folder.
+            if (item.Trim().Replace('\\', '/').StartsWith("//", StringComparison.Ordinal))
+            {
+                throw new TaskRequestException($"The additional directory '{item}' must be a folder on a local drive, written without a \\\\ prefix.");
+            }
+
+            string directory, real;
             try
             {
                 directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(item.Trim()));
+                real = Directory.Exists(directory) ? Path.TrimEndingDirectorySeparator(PermissionPolicy.RealPath(directory)) : directory;
             }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
             {
                 throw new TaskRequestException($"The additional directory '{item}' isn't a valid path.");
             }
@@ -462,9 +499,11 @@ public sealed class TaskManager
                 throw new TaskRequestException($"The additional directory '{directory}' doesn't exist.");
             }
 
-            if (Path.GetPathRoot(directory) == directory || Path.GetDirectoryName(directory) is null
-                || (home.Length > 0 && PermissionPolicy.IsInside(home, directory))
-                || (Acp.AgentProcess.GeminiHome() is { } gemini && (PermissionPolicy.IsInside(directory, gemini) || PermissionPolicy.IsInside(gemini, directory))))
+            // A link can name a broad folder under a narrow name, so the place that it leads to counts too.
+            if (new[] { directory, real }.Any(folder => Path.GetPathRoot(folder) == folder || Path.GetDirectoryName(folder) is null
+                || folder.Replace('\\', '/').StartsWith("//", StringComparison.Ordinal)
+                || (home.Length > 0 && PermissionPolicy.IsInside(home, folder))
+                || (Acp.AgentProcess.GeminiHome() is { } gemini && (PermissionPolicy.IsInside(folder, gemini) || PermissionPolicy.IsInside(gemini, folder)))))
             {
                 throw new TaskRequestException($"The additional directory '{directory}' is too broad: it is a drive, the home directory or a folder above it, or Antigravity's own folder. Name the project folder that the task needs.");
             }
@@ -507,9 +546,13 @@ public sealed class TaskManager
 
         foreach (string command in result)
         {
-            if (command.Length > 300 || command.Any(c => char.IsControl(c) || c is '`' or ';' or '|' or '&' or '<' or '>' or '\n'))
+            // The line must mean the same in every shell, so nothing in it can chain, redirect, or substitute,
+            // and no character can pass for a space or a quote without being one.
+            if (command.Length > 300 || command.Contains("$(", StringComparison.Ordinal)
+                || command.Any(c => char.IsControl(c) || c is '`' or ';' or '|' or '&' or '<' or '>' or '{' or '}' or '\u2018' or '\u2019' or '\u201C' or '\u201D'
+                    || (c != ' ' && (char.IsSeparator(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format))))
             {
-                throw new TaskRequestException($"The approved command '{command}' must be one plain command line of at most 300 characters, without ;, |, &, <, >, or backticks.");
+                throw new TaskRequestException($"The approved command '{command}' must be one plain command line of at most 300 characters, without ;, |, &, <, >, braces, $(, backticks, or typographic quotes and spaces.");
             }
         }
 
@@ -571,10 +614,21 @@ public sealed class TaskManager
             throw new TaskRequestException($"Unknown sessionId '{sessionId}'. Gemini Sidekick continues only sessions that it started. Omit sessionId to start a new conversation.");
         }
 
+        // The list of sessions is a file on disk, so its directories pass the same check as a caller's.
+        IReadOnlyList<string> directories;
+        try
+        {
+            directories = ResolveAdditional(stored.AdditionalDirectories, stored.WorkingDirectory);
+        }
+        catch (TaskRequestException ex)
+        {
+            throw new TaskRequestException($"Session '{sessionId}' can't continue: {ex.Message} Omit sessionId to start a new conversation.");
+        }
+
         JsonObject info;
         try
         {
-            info = await _client.ResumeSessionAsync(stored.Id, stored.WorkingDirectory, stored.AdditionalDirectories, cancellationToken).ConfigureAwait(false);
+            info = await _client.ResumeSessionAsync(stored.Id, stored.WorkingDirectory, directories, cancellationToken).ConfigureAwait(false);
         }
         catch (NotSupportedException)
         {
@@ -603,7 +657,7 @@ public sealed class TaskManager
             Thinking = stored.Thinking,
             Title = stored.Title,
             TaskCount = stored.Tasks,
-            AdditionalDirectories = stored.AdditionalDirectories,
+            AdditionalDirectories = directories,
             ForkedFrom = stored.ForkedFrom,
         };
         session = _sessions.GetOrAdd(session.Id, session);
@@ -840,14 +894,23 @@ public sealed class TaskManager
         string? reason = null;
         if (!allow && kind == "execute")
         {
+            // The agent can ask to run a command in another folder. The checks assume the working directory
+            // of the task or a folder below it, and an approved command runs only where the user approved it.
+            string? folder = new[] { toolCall.Obj("rawInput"), toolCall.Obj("args") }
+                .Select(input => input.Str("Cwd") ?? input.Str("cwd") ?? input.Str("WorkingDirectory") ?? input.Str("workdir"))
+                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? subject.Str("cwd");
+            bool below = folder is null || PermissionPolicy.IsInside(folder, task.WorkingDirectory);
+            bool same = folder is null || (below && PermissionPolicy.IsInside(task.WorkingDirectory, folder));
             CommandVerdict verdict = commandLine is null
                 ? CommandVerdict.Rejected("the server didn't receive the command line, so it can't tell whether the command only reads")
-                : PermissionPolicy.CheckCommand(commandLine, task.WorkingDirectory, task.AdditionalDirectories);
+                : !below
+                    ? CommandVerdict.Rejected($"the command would run in '{folder}', which is outside the working directory. Run it in the working directory, and name other files with absolute paths", outside: true)
+                    : PermissionPolicy.CheckCommand(commandLine, task.WorkingDirectory, task.AdditionalDirectories);
             allow = verdict.Allowed;
             reason = verdict.Reason;
 
             // A command that the user approved for the task runs as it is, and only as it is.
-            if (!allow && commandLine is not null && task.Permission == PermissionLevel.AcceptEdits
+            if (!allow && commandLine is not null && same && task.Permission == PermissionLevel.AcceptEdits
                 && task.AllowCommands.Contains(PermissionPolicy.NormalizeCommand(commandLine), StringComparer.Ordinal))
             {
                 allow = true;
@@ -888,7 +951,10 @@ public sealed class TaskManager
         // With the user's consent to be asked, a denial becomes a question, and the user decides this one operation.
         if (!allow && task.AsksUser)
         {
-            string wanted = commandLine is not null ? $"run the command `{commandLine}`" : $"{DescribeRequest(kind)}: {title}";
+            List<string> targets = [.. RequestedPaths(toolCall).Concat(known?.Paths ?? []).Distinct(StringComparer.OrdinalIgnoreCase).Take(5)];
+            string wanted = commandLine is not null
+                ? $"run the command `{commandLine}`"
+                : $"{DescribeRequest(kind)}: {title}{(targets.Count == 0 ? "" : $" ({string.Join(", ", targets)})")}";
             bool? answer = await task.AskUserAsync(
                 $"Gemini asks to {wanted}\n\nThe '{Settings.PermissionName(task.Permission)}' permission level of the task \"{task.Title}\" doesn't allow it: {reason}.\n\nAllow it this once?",
                 _settings.AskUserWait).ConfigureAwait(false);
