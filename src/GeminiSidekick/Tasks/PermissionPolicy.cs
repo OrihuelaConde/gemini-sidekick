@@ -180,7 +180,9 @@ public static partial class PermissionPolicy
         "variable ($name, %NAME%, or ~); no option writes a file or starts a program; and every path stays inside the " +
         "working directory, so use relative paths. Quote search patterns. Backslashes inside a quoted pattern are fine, as " +
         "in git grep -n \"\\.Files\"; put a pattern that contains double quotes in single quotes. In PowerShell, filter " +
-        "with Where-Object Path -notmatch 'text' instead of a script block. A denied command doesn't end the task: go on " +
+        "with Where-Object Path -notmatch 'text' instead of a script block. To explore, prefer one recursive command to many " +
+        "small ones: git ls-files or Get-ChildItem -Recurse -Name to list the files, and git grep -n, rg -n, grep -rn, or " +
+        "Get-ChildItem -Recurse | Select-String to search them all at once. A denied command doesn't end the task: go on " +
         "with a command that fits these rules.";
 
     private const string SingleTurn =

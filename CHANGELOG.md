@@ -8,7 +8,9 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 
 - When Gemini stops after a denied operation, the server tells it what was denied and why, and asks it to continue, up to three times in a row. The third time, it asks for the final answer with what Gemini has found. Before, the task failed without output.
 - Each denied operation in the result shows the reason, and a task that still fails says how to continue it with its `sessionId`.
-- The instructions for `read-only` and `accept-edits` list the forms of command that the server accepts.
+- The instructions for `read-only` and `accept-edits` list the forms of command that the server accepts, and suggest one recursive command, such as `git grep -n` or `Get-ChildItem -Recurse`, instead of many small ones.
+- The server recognizes a sign-in error by its message, such as "Authentication required", not by any message that contains "auth" or any error with code -32000.
+- The workflows use `actions/upload-artifact` and `actions/download-artifact` v7, which run on Node.js 24.
 
 ### Fixed
 

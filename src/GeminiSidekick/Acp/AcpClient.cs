@@ -20,7 +20,7 @@ public delegate string? PermissionHandler(string sessionId, JsonObject request);
 /// The client speaks protocol versions 1 and 2. It offers version 2 and follows the version that the agent selects.
 /// A single agent process serves every session. The process starts on first use and restarts after a crash.
 /// </remarks>
-public sealed class AcpClient : IAsyncDisposable
+public sealed partial class AcpClient : IAsyncDisposable
 {
     private const int HighestProtocolVersion = 2;
 
@@ -389,11 +389,24 @@ public sealed class AcpClient : IAsyncDisposable
     /// <inheritdoc/>
     public async ValueTask DisposeAsync() => await ShutdownAsync().ConfigureAwait(false);
 
-    private static bool IsAuthenticationError(JsonRpcException ex) =>
-        ex.Code == -32000
-        || ex.Message.Contains("auth", StringComparison.OrdinalIgnoreCase)
-        || ex.Message.Contains("sign in", StringComparison.OrdinalIgnoreCase)
-        || ex.Message.Contains("log in", StringComparison.OrdinalIgnoreCase);
+    private static bool IsAuthenticationError(JsonRpcException ex) => IsAuthenticationError(ex.Code, ex.Message);
+
+    /// <summary>Determines whether an error from the agent means that the user must sign in.</summary>
+    /// <param name="code">The JSON-RPC error code.</param>
+    /// <param name="message">The error message.</param>
+    /// <returns><see langword="true"/> if the error asks for a sign-in.</returns>
+    /// <remarks>
+    /// ACP reports a missing sign-in with code -32000 and a message such as "Authentication required". Other
+    /// failures use the same code, and words such as "author" contain "auth", so the message must name the
+    /// sign-in itself. Errors of the JSON-RPC protocol, such as an unknown method, never ask for one.
+    /// </remarks>
+    public static bool IsAuthenticationError(int code, string message) =>
+        code is not (-32700 or -32600 or -32601) && SignInMessage().IsMatch(message);
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"\b(authentication (is )?required|auth required|not authenticated|unauthenticated|not (signed|logged) in|(sign|log) ?in (is )?required|(please|must) (sign|log) ?in|login required|credentials? (are |is )?(missing|expired|invalid)|token (has )?expired)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex SignInMessage();
 
     private static IEnumerable<(string? Id, string? Name)> FlattenOptions(JsonArray? options)
     {

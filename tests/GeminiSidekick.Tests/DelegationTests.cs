@@ -551,4 +551,17 @@ public sealed class DelegationTests
         Assert.Contains(reason, verdict.Reason);
         Assert.Equal(outside, verdict.OutsideWorkingDirectory);
     }
+
+    [Theory]
+    [InlineData(-32000, "Authentication required", true)]
+    [InlineData(-32000, "You are not logged in. Please log in.", true)]
+    [InlineData(-32603, "Unauthenticated: token has expired", true)]
+    [InlineData(-32000, "Internal error", false)]
+    [InlineData(-32000, "The author of the file is unknown", false)]
+    [InlineData(-32000, "Unauthorized access to C:\\Windows", false)]
+    [InlineData(-32601, "Method not found: authenticate", false)]
+    public void RecognizesSignInErrors(int code, string message, bool expected)
+    {
+        Assert.Equal(expected, GeminiSidekick.Acp.AcpClient.IsAuthenticationError(code, message));
+    }
 }
