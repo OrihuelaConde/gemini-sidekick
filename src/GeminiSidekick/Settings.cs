@@ -1,3 +1,5 @@
+using GeminiSidekick.Acp;
+
 namespace GeminiSidekick;
 
 /// <summary>Defines how the server answers the agent's permission requests during a task.</summary>
@@ -42,6 +44,28 @@ public sealed class Settings
     /// <summary>Gets the identifier of the ACP authentication method to use when the agent requires sign-in.</summary>
     public string AuthMethod { get; private init; } = "oauth-personal";
 
+    /// <summary>
+    /// Gets the Gemini API key to give the agent, or <see langword="null"/> to let the agent use its own sign-in.
+    /// </summary>
+    /// <remarks>
+    /// The key reaches the agent only through its environment, as <c>GEMINI_API_KEY</c>. The server never writes
+    /// it to a request, a log, or a report.
+    /// </remarks>
+    public string? ApiKey { get; private init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the server signs in to the agent as soon as it starts, with
+    /// <see cref="AuthMethod"/>. That is the case for the methods that need no browser: an API key and
+    /// Gemini Enterprise Agent Platform.
+    /// </summary>
+    public bool SignsInAtStart => AuthMethod is "gemini-api-key" or "agent-platform";
+
+    /// <summary>
+    /// Gets the directory where the server keeps the list of the sessions that it started, so that it can resume
+    /// them after a restart, or <see langword="null"/> to keep them only in memory.
+    /// </summary>
+    public string? StateDirectory { get; private init; }
+
     /// <summary>Gets the permission level for tasks that don't specify one.</summary>
     public PermissionLevel DefaultPermission { get; private init; } = PermissionLevel.ReadOnly;
 
@@ -64,18 +88,27 @@ public sealed class Settings
         var defaults = new Settings();
         string? arguments = Read("GEMINI_SIDEKICK_AGY_ARGS");
         string? dataDirectory = Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_AGY_DATA_DIR")?.Trim();
+        string? apiKey = Read("GEMINI_SIDEKICK_API_KEY");
+
+        // Custom arguments mean a custom agent setup, so the managed directory is opt-in there.
+        string? managedDirectory = dataDirectory switch
+        {
+            null => arguments is null ? defaults.AgentDataDirectory : null,
+            "" or "none" or "off" => null,
+            _ => dataDirectory,
+        };
         return new Settings
         {
-            // Custom arguments mean a custom agent setup, so the managed directory is opt-in there.
-            AgentDataDirectory = dataDirectory switch
-            {
-                null => arguments is null ? defaults.AgentDataDirectory : null,
-                "" or "none" or "off" => null,
-                _ => dataDirectory,
-            },
+            AgentDataDirectory = managedDirectory,
             AgentCommand = Read("GEMINI_SIDEKICK_AGY_PATH") ?? defaults.AgentCommand,
             AgentArguments = arguments is null ? defaults.AgentArguments : SplitArguments(arguments),
-            AuthMethod = Read("GEMINI_SIDEKICK_AUTH_METHOD") ?? defaults.AuthMethod,
+            ApiKey = apiKey,
+
+            // A key of the server's own means an API-key sign-in, unless another method is set explicitly.
+            AuthMethod = Read("GEMINI_SIDEKICK_AUTH_METHOD") ?? (apiKey is null ? defaults.AuthMethod : "gemini-api-key"),
+            StateDirectory = Read("GEMINI_SIDEKICK_STATE_DIR") is { } state
+                ? (state is "none" or "off" ? null : state)
+                : managedDirectory is null ? null : AgentProcess.DataDirectoryPath(managedDirectory),
             DefaultPermission = TryParsePermission(Read("GEMINI_SIDEKICK_DEFAULT_PERMISSION"), out PermissionLevel level) ? level : defaults.DefaultPermission,
             DefaultModel = Read("GEMINI_SIDEKICK_DEFAULT_MODEL"),
             StartTimeout = ReadSeconds("GEMINI_SIDEKICK_START_TIMEOUT") ?? defaults.StartTimeout,

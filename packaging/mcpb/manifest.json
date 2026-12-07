@@ -31,7 +31,8 @@
       "env": {
         "GEMINI_SIDEKICK_AGY_PATH": "${user_config.agy_path}",
         "GEMINI_SIDEKICK_DEFAULT_PERMISSION": "${user_config.default_permission}",
-        "GEMINI_SIDEKICK_DEFAULT_MODEL": "${user_config.default_model}"
+        "GEMINI_SIDEKICK_DEFAULT_MODEL": "${user_config.default_model}",
+        "GEMINI_SIDEKICK_API_KEY": "${user_config.api_key}"
       }
     }
   },
@@ -66,6 +67,14 @@
       "description": "What Gemini may do when Claude doesn't say: \"read-only\" (read, search, and fetch web pages), \"accept-edits\" (also change files), or \"full-access\" (also run commands).",
       "required": false,
       "default": "read-only"
+    },
+    "api_key": {
+      "type": "string",
+      "title": "Gemini API key (optional)",
+      "description": "Leave it empty to use your Google sign-in in Antigravity. Enter a key from Google AI Studio to bill the requests to that key's project instead.",
+      "sensitive": true,
+      "required": false,
+      "default": ""
     },
     "default_model": {
       "type": "string",

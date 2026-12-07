@@ -289,12 +289,27 @@ public sealed partial class DelegatedTask
         {
             string last = _messages.Count == 0 ? "" : _messages[^1].Text.ToString().Trim();
             System.Text.RegularExpressions.Match match = ServiceErrorPattern().Match(last);
-            return match.Success ? match.Groups[1].Value.Trim() : null;
+            if (!match.Success)
+            {
+                match = ExecutorErrorPattern().Match(last);
+            }
+
+            if (!match.Success)
+            {
+                return null;
+            }
+
+            string error = match.Groups[1].Value.Trim();
+            return error.Length <= 600 ? error : error[..597] + "...";
         }
     }
 
     [System.Text.RegularExpressions.GeneratedRegex(@"(?:^|\n)\s*⚠\s*([A-Z][A-Z_]+ \(code \d+\)[^\n]*)$")]
     private static partial System.Text.RegularExpressions.Regex ServiceErrorPattern();
+
+    // With an API key, Antigravity reports a rejected request, such as an invalid key, this way.
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?:^|\n)\s*⚠\s*(agent executor error:.*)$", System.Text.RegularExpressions.RegexOptions.Singleline)]
+    private static partial System.Text.RegularExpressions.Regex ExecutorErrorPattern();
 
     /// <summary>Moves the task to a final state. Later calls have no effect.</summary>
     /// <param name="state">The final state.</param>

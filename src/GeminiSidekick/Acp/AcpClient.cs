@@ -53,9 +53,6 @@ public sealed partial class AcpClient : IAsyncDisposable
     /// <summary>Gets the result of the last successful <c>initialize</c> request.</summary>
     public JsonObject? InitializeResult { get; private set; }
 
-    /// <summary>Gets the sign-in URL that the agent printed most recently, or <see langword="null"/> if it printed none.</summary>
-    public string? SignInUrl { get; private set; }
-
     /// <summary>Gets a value indicating whether the agent process is running and initialized.</summary>
     public bool IsConnected => _ready && _connection is { } connection && !connection.Closed.IsCancellationRequested && _process is { HasExited: false };
 
@@ -131,6 +128,50 @@ public sealed partial class AcpClient : IAsyncDisposable
         {
             await LoginAsync(_settings.LoginWait, cancellationToken).ConfigureAwait(false);
             return await SendNewSessionAsync(workingDirectory, instructions, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Gets a value indicating whether the agent can resume a session that an earlier agent process created.</summary>
+    /// <remarks>
+    /// The server uses <c>session/resume</c> only. Antigravity also offers <c>session/load</c>, which replays the
+    /// whole conversation and answers as if it succeeded for a session that doesn't exist.
+    /// </remarks>
+    public bool CanResumeSessions =>
+        (InitializeResult.Obj("agentCapabilities") ?? InitializeResult.Obj("capabilities")) is { } capabilities
+        && (capabilities.Obj("sessionCapabilities") ?? capabilities.Obj("session"))?["resume"] is JsonObject;
+
+    /// <summary>Resumes a session that an earlier agent process created, signing in first if the agent requires it.</summary>
+    /// <param name="sessionId">The session to resume.</param>
+    /// <param name="workingDirectory">The working directory of the session.</param>
+    /// <param name="cancellationToken">A token that abandons the request.</param>
+    /// <returns>The result of <c>session/resume</c>, with the same members as the result of <c>session/new</c>.</returns>
+    /// <exception cref="NotSupportedException">The agent can't resume sessions.</exception>
+    /// <exception cref="JsonRpcException">The agent doesn't know the session.</exception>
+    public async Task<JsonObject> ResumeSessionAsync(string sessionId, string workingDirectory, CancellationToken cancellationToken)
+    {
+        await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+        if (!CanResumeSessions)
+        {
+            throw new NotSupportedException("The agent can't resume sessions.");
+        }
+
+        try
+        {
+            return await SendResumeAsync().ConfigureAwait(false);
+        }
+        catch (JsonRpcException ex) when (IsAuthenticationError(ex))
+        {
+            await LoginAsync(_settings.LoginWait, cancellationToken).ConfigureAwait(false);
+            return await SendResumeAsync().ConfigureAwait(false);
+        }
+
+        async Task<JsonObject> SendResumeAsync()
+        {
+            JsonRpcConnection connection = _connection ?? throw new IOException("The agent isn't running.");
+            var parameters = new JsonObject { ["sessionId"] = sessionId, ["cwd"] = workingDirectory, ["mcpServers"] = new JsonArray() };
+            JsonObject session = await connection.RequestAsync("session/resume", parameters, cancellationToken).ConfigureAwait(false) as JsonObject ?? [];
+            session["sessionId"] ??= sessionId;
+            return session;
         }
     }
 
@@ -356,7 +397,6 @@ public sealed partial class AcpClient : IAsyncDisposable
             // A finished attempt, successful or not, never blocks a new one.
             if (_login is null || _login.IsCompleted)
             {
-                SignInUrl = null;
                 _login = RunLoginAsync();
             }
 
@@ -368,11 +408,9 @@ public sealed partial class AcpClient : IAsyncDisposable
 
         if (finished != login)
         {
-            string link = SignInUrl is null
-                ? "A browser window should be open on this computer for the Google sign-in."
-                : $"If no browser window opened, open this link on this computer: {SignInUrl}";
+            // Antigravity opens the browser itself and doesn't tell the client a link.
             throw new AuthenticationRequiredException(
-                $"Antigravity needs a Google sign-in (method '{ChooseAuthMethod()}'). {link} " +
+                $"Antigravity needs a Google sign-in (method '{ChooseAuthMethod()}'). A browser window should be open on this computer for the Google sign-in. " +
                 "Ask the user to complete the sign-in, then call the tool again. " +
                 "Alternatively, the user can run `agy acp --login` in a terminal.");
         }
@@ -475,14 +513,20 @@ public sealed partial class AcpClient : IAsyncDisposable
             arguments.AddRange(["--app-data-dir", dataDirectory]);
         }
 
-        AgentProcess process = AgentProcess.Start(_settings.AgentCommand, arguments);
+        // The API key reaches the agent only through its environment, never through a request.
+        Dictionary<string, string> environment = [];
+        if (_settings.ApiKey is { } apiKey)
+        {
+            environment["GEMINI_API_KEY"] = apiKey;
+        }
+
+        AgentProcess process = AgentProcess.Start(_settings.AgentCommand, arguments, environment);
         var connection = new JsonRpcConnection(process.Output, process.Input, "acp")
         {
             NotificationHandler = OnNotification,
             RequestHandler = OnRequestAsync,
         };
 
-        process.Stderr.LineReceived += OnStderrLine;
         _process = process;
         _connection = connection;
         _ = Task.Run(() => MonitorAsync(process, connection));
@@ -532,9 +576,47 @@ public sealed partial class AcpClient : IAsyncDisposable
             throw new NotSupportedException($"The agent selected ACP protocol version {ProtocolVersion}, which this client doesn't support.");
         }
 
-        _ready = true;
         Log.Info($"Connected to {AgentDescription} with ACP protocol version {ProtocolVersion}.");
+        if (_settings.SignsInAtStart)
+        {
+            await SignInWithoutBrowserAsync(connection, cancellationToken).ConfigureAwait(false);
+        }
+
+        _ready = true;
     }
+
+    /// <summary>Signs in with a method that needs no browser, such as an API key, before the first session.</summary>
+    /// <remarks>
+    /// Without this step, the agent would use the Google sign-in that it keeps for the user, and the
+    /// configured method would never apply.
+    /// </remarks>
+    private async Task SignInWithoutBrowserAsync(JsonRpcConnection connection, CancellationToken cancellationToken)
+    {
+        string method = _settings.AuthMethod;
+        List<string> offered = [.. (InitializeResult.Arr("authMethods") ?? []).Select(m => m.Str("methodId") ?? m.Str("id")).OfType<string>()];
+        if (!offered.Contains(method))
+        {
+            throw new AuthenticationRequiredException(
+                $"GEMINI_SIDEKICK_AUTH_METHOD is '{method}', but the agent doesn't offer that sign-in method. Methods offered: {(offered.Count == 0 ? "none" : string.Join(", ", offered))}.");
+        }
+
+        try
+        {
+            Log.Info($"Signing in to the agent with method '{method}'.");
+            await connection.RequestAsync(ProtocolVersion >= 2 ? "auth/login" : "authenticate", new JsonObject { ["methodId"] = method }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonRpcException ex)
+        {
+            string hint = method == "gemini-api-key"
+                ? "Set GEMINI_SIDEKICK_API_KEY to a key from Google AI Studio, or unset GEMINI_SIDEKICK_AUTH_METHOD to use the Google sign-in."
+                : "Set GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION, and sign in with `gcloud auth application-default login`, or unset GEMINI_SIDEKICK_AUTH_METHOD to use the Google sign-in.";
+            throw new AuthenticationRequiredException($"Antigravity rejected the sign-in with method '{method}': {Redact(ex.Message)} {hint}");
+        }
+    }
+
+    /// <summary>Removes the API key from a text, in case the agent repeats it in an error.</summary>
+    private string Redact(string text) =>
+        _settings.ApiKey is { Length: > 0 } key ? text.Replace(key, "[API key]", StringComparison.Ordinal) : text;
 
     private static string DescribeStderr(AgentProcess process)
     {
@@ -564,19 +646,8 @@ public sealed partial class AcpClient : IAsyncDisposable
         connection?.Close();
         if (process is not null)
         {
-            process.Stderr.LineReceived -= OnStderrLine;
             await process.StopAsync().ConfigureAwait(false);
             process.Dispose();
-        }
-    }
-
-    private void OnStderrLine(string line)
-    {
-        int start = line.IndexOf("https://", StringComparison.OrdinalIgnoreCase);
-        if (start >= 0 && _login is { IsCompleted: false })
-        {
-            int end = line.IndexOfAny([' ', '\t', '"', '\''], start);
-            SignInUrl = end < 0 ? line[start..] : line[start..end];
         }
     }
 

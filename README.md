@@ -141,7 +141,7 @@ Ask Claude to delegate in plain language, for example "ask Gemini to review this
 | `gemini_task_cancel` | Stops a running task. |
 | `gemini_status` | Reports the agent installation, the models, the configuration, and every task of the session. |
 
-Gemini doesn't see Claude's conversation. Each task runs in its own Antigravity session with only the task text. To send a follow-up that keeps Gemini's context, Claude passes the `sessionId` of the earlier task.
+Gemini doesn't see Claude's conversation. Each task runs in its own Antigravity session with only the task text. To send a follow-up that keeps Gemini's context, Claude passes the `sessionId` of the earlier task. The server keeps a list of the sessions that it started, so a follow-up also works after Claude or the agent restarts: the server resumes the session in Antigravity, which keeps the conversation. A `sessionId` that Gemini Sidekick didn't start, such as one of your own Antigravity conversations, is refused.
 
 A wait that times out doesn't cancel the task. The task keeps running, and `gemini_task_status` returns the result later. Tasks live in the memory of the server process, so they end when Claude closes the server.
 
@@ -182,7 +182,9 @@ The server reads its configuration from environment variables. In Claude Desktop
 | `GEMINI_SIDEKICK_AGY_PATH` | `agy` | Agent executable, as a name on `PATH` or a full path |
 | `GEMINI_SIDEKICK_AGY_ARGS` | `acp` | Arguments that start the agent in ACP mode |
 | `GEMINI_SIDEKICK_AGY_DATA_DIR` | `gemini-sidekick` | Agent data directory under `~/.gemini` where the server writes the settings that make Antigravity ask for permission. Must be a plain folder name that Antigravity doesn't use itself; if the server can't prepare the directory, it starts no task. `none` leaves Antigravity's own settings in use, which disables that safeguard. Custom `GEMINI_SIDEKICK_AGY_ARGS` also disable it unless you set this variable. While it's disabled, `gemini_status` and each task result show a warning. |
-| `GEMINI_SIDEKICK_AUTH_METHOD` | `oauth-personal` | ACP sign-in method to request when the agent requires a sign-in |
+| `GEMINI_SIDEKICK_AUTH_METHOD` | `oauth-personal` | ACP sign-in method. `oauth-personal` and `oauth-business` sign in with Google in the browser when the agent asks. `gemini-api-key` and `agent-platform` sign in as soon as the agent starts; see [Sign in with an API key](#sign-in-with-an-api-key) |
+| `GEMINI_SIDEKICK_API_KEY` | None | Gemini API key for the `gemini-api-key` method, which it selects unless `GEMINI_SIDEKICK_AUTH_METHOD` says otherwise |
+| `GEMINI_SIDEKICK_STATE_DIR` | The agent data directory | Directory of `gemini-sidekick-sessions.json`, the list of sessions that the server can resume after a restart. `none` keeps the list in memory only |
 | `GEMINI_SIDEKICK_DEFAULT_PERMISSION` | `read-only` | Permission level for tasks that don't specify one |
 | `GEMINI_SIDEKICK_DEFAULT_MODEL` | Agent's current model | Model for tasks that don't specify one |
 | `GEMINI_SIDEKICK_DEFAULT_WAIT` | `240` | Seconds that a blocking delegation waits |
@@ -190,6 +192,14 @@ The server reads its configuration from environment variables. In Claude Desktop
 | `GEMINI_SIDEKICK_LOGIN_WAIT` | `120` | Seconds that a delegation waits for you to complete the Google sign-in |
 | `GEMINI_SIDEKICK_LOG_LEVEL` | `info` | `warn`, `info`, `debug`, or `trace` |
 | `GEMINI_SIDEKICK_LOG_FILE` | None | File that receives a copy of the log |
+
+### Sign in with an API key
+
+By default, Antigravity uses your Google sign-in, and the usage counts against your Antigravity plan. To use a Gemini API key instead, which bills the requests to its Google Cloud project, set `GEMINI_SIDEKICK_API_KEY` to a key from [Google AI Studio](https://aistudio.google.com/apikey). The server passes the key to `agy` through the environment of the agent process, as `GEMINI_API_KEY`, and never writes it to a request, a log, or a result. Your Google sign-in stays as it is for your other Antigravity sessions.
+
+To use Gemini Enterprise Agent Platform, formerly Vertex AI, set `GEMINI_SIDEKICK_AUTH_METHOD` to `agent-platform`, set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, and sign in with `gcloud auth application-default login`.
+
+Antigravity accepts any API key at sign-in and checks it with the first request. A task with an invalid key fails, and the result says that the service rejected the key.
 
 ## Terms of service
 
@@ -199,7 +209,7 @@ The same clause prohibits three things. Gemini Sidekick is built to stay clear o
 
 | The terms prohibit | What Gemini Sidekick does |
 |---|---|
-| Using Antigravity credentials, such as OAuth tokens, in third-party software outside the official runtime | It never reads, stores, or forwards credentials. `agy` performs the sign-in and keeps the tokens. |
+| Using Antigravity credentials, such as OAuth tokens, in third-party software outside the official runtime | It never reads, stores, or forwards Antigravity's credentials. `agy` performs the Google sign-in and keeps the tokens. A Gemini API key that you set goes only to `agy`, through its environment. |
 | Modifying or bypassing the runtime, or using the harness as a raw model proxy for an external agent loop or inference backend | It starts the unmodified `agy acp` binary and delegates whole tasks. Antigravity runs its own agent loop with its own tools, system prompt, and sandbox. The server exposes no completion-style interface and no way to turn the agent's tools off. |
 | Sharing, pooling, or reselling individual entitlements across users | It runs on your computer with your own sign-in, for a single user. |
 
@@ -211,7 +221,7 @@ According to the terms, a violation can lead to a suspension of Antigravity acce
 
 Gemini Sidekick runs on your computer and has no network code of its own. It passes each task's text and working directory to the Antigravity CLI over standard input and output. The Antigravity CLI sends the task, and the files that the agent reads while it works, to Google under your Antigravity account and Google's terms.
 
-The server collects no telemetry and keeps tasks only in memory. It writes a log file only if you set `GEMINI_SIDEKICK_LOG_FILE`. At the `trace` level, that log contains the full text of tasks and results.
+The server collects no telemetry and keeps tasks only in memory. On disk, it keeps only the list of the sessions that it started, with their working directory, permission level, and model, in `gemini-sidekick-sessions.json` in the agent data directory. It writes a log file only if you set `GEMINI_SIDEKICK_LOG_FILE`. At the `trace` level, that log contains the full text of tasks and results.
 
 ## Requirements
 
@@ -284,12 +294,13 @@ The `dist` branch holds the plugin as Claude Code installs it. A workflow rebuil
 
 Replace `win-x64` with the runtime identifier of your system: `win-arm64`, `osx-arm64`, `osx-x64`, `linux-x64`, or `linux-arm64`. Native AOT builds only for the system it runs on.
 
+On Windows, the Native AOT linker finds Visual Studio through `vswhere.exe`. If `dotnet publish` fails with error MSB3073 and says that `vswhere.exe` isn't recognized, add `C:\Program Files (x86)\Microsoft Visual Studio\Installer` to `PATH` and publish again.
+
 The tests start the server against a scripted ACP agent, so they don't need Antigravity or a Google account. The project treats warnings as errors and enables the Native AOT analyzers, so a build fails on code that isn't compatible with Native AOT.
 
 ## Limitations
 
-- The server supports only the sign-in of the Antigravity CLI. It has no API key mode of its own.
-- Tasks don't survive a restart of the server.
+- Tasks don't survive a restart of the server. Their sessions do: a follow-up with the `sessionId` of an earlier task resumes it.
 - Gemini receives text prompts only. The server doesn't forward images or MCP servers to the agent.
 
 ## License

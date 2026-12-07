@@ -4,6 +4,8 @@
 //   --protocol 1|2    The highest protocol version that the agent accepts. Default: 1.
 //   --require-auth    Rejects session/new until the client signs in.
 //   --strict          Rejects an initialize request that offers a newer protocol version.
+//   --resumable       Offers session/resume, which accepts any identifier that starts with "sess-".
+//   --api-key         Requires a sign-in with the gemini-api-key method and the GEMINI_API_KEY environment variable.
 //
 // The prompt text selects the behavior of a turn:
 //   EDIT   asks permission for a file edit, then reports the outcome.
@@ -13,6 +15,7 @@
 //   QUIET[x] asks permission to run the shell command x, and says nothing if the answer is no.
 //   STUBBORN[x] works like QUIET[x] in this turn and in every later turn of the session.
 //   OUTAGE answers with a service error, as Antigravity does when its backend fails.
+//   BADKEY answers with the error that Antigravity reports for an invalid API key.
 //   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
 //   RULES  reports the system instructions that the session received.
 //   MODE   reports the session mode and the thinking level.
@@ -26,6 +29,8 @@ using System.Text.Json.Nodes;
 int maxProtocol = 1;
 bool requireAuth = false;
 bool strict = false;
+bool resumable = false;
+bool apiKeyOnly = false;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -38,6 +43,13 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "--strict":
             strict = true;
+            break;
+        case "--resumable":
+            resumable = true;
+            break;
+        case "--api-key":
+            apiKeyOnly = true;
+            requireAuth = true;
             break;
     }
 }
@@ -103,17 +115,42 @@ while (await reader.ReadLineAsync() is { } line)
                     ["agentCapabilities"] = new JsonObject
                     {
                         ["loadSession"] = false,
+                        ["sessionCapabilities"] = resumable ? new JsonObject { ["resume"] = new JsonObject() } : new JsonObject(),
                         ["_meta"] = new JsonObject { ["antigravity"] = new JsonObject { ["systemPrompt"] = new JsonObject { ["append"] = true } } },
                     },
                     ["agentInfo"] = new JsonObject { ["name"] = "fake-agent", ["version"] = "1.0.0" },
-                    ["authMethods"] = new JsonArray(new JsonObject { ["id"] = "oauth-personal", ["name"] = "Log in with Google" }),
+                    ["authMethods"] = new JsonArray(
+                        new JsonObject { ["id"] = "oauth-personal", ["name"] = "Log in with Google" },
+                        new JsonObject { ["id"] = "gemini-api-key", ["name"] = "Gemini API key" }),
                 });
             break;
 
         case "authenticate" when protocol == 1:
         case "auth/login" when protocol == 2:
             Console.Error.WriteLine("Open the following link to authenticate the ACP server: https://example.test/signin?code=abc");
-            authenticated = (string?)parameters["methodId"] == "oauth-personal";
+            string? methodId = (string?)parameters["methodId"];
+            if (methodId == "gemini-api-key")
+            {
+                string? key = Environment.GetEnvironmentVariable("GEMINI_API_KEY");
+                if (string.IsNullOrEmpty(key))
+                {
+                    Error(id, -32602, "GEMINI_API_KEY is not set; pass an API key in _meta.apiKey or set the GEMINI_API_KEY environment variable.");
+                    break;
+                }
+
+                if (key != "test-key-123")
+                {
+                    Error(id, -32602, $"API key {key} is not valid.");
+                    break;
+                }
+
+                Console.Error.WriteLine("fake agent: signed in with an API key");
+                authenticated = true;
+                Reply(id, new JsonObject());
+                break;
+            }
+
+            authenticated = methodId == "oauth-personal" && !apiKeyOnly;
             if (authenticated)
             {
                 Reply(id, new JsonObject());
@@ -132,60 +169,26 @@ while (await reader.ReadLineAsync() is { } line)
                 break;
             }
 
-            var session = new JsonObject { ["sessionId"] = $"sess-{++sessions}" };
-            if ((string?)parameters["_meta"]?["antigravity"]?["systemPrompt"]?["append"] is { } appended)
-            {
-                instructions[(string)session["sessionId"]!] = appended;
-            }
+            var session = BuildSession($"sess-{++sessions}", parameters);
+            Reply(id, session);
+            break;
 
-            session["modes"] = new JsonObject
+        case "session/resume" when resumable:
+            string resumed = (string?)parameters["sessionId"] ?? "";
+            if (requireAuth && !authenticated)
             {
-                ["currentModeId"] = "default",
-                ["availableModes"] = new JsonArray(
-                    new JsonObject { ["id"] = "default", ["name"] = "Default" },
-                    new JsonObject { ["id"] = "accept-edits", ["name"] = "Accept edits" },
-                    new JsonObject { ["id"] = "auto", ["name"] = "Auto" },
-                    new JsonObject { ["id"] = "plan", ["name"] = "Plan" }),
-            };
-            var thinking = new JsonObject
+                Error(id, -32000, "Authentication required");
+            }
+            else if (resumed.StartsWith("sess-", StringComparison.Ordinal))
             {
-                ["id"] = "thought_level",
-                ["name"] = "Thinking Level",
-                ["category"] = "thought_level",
-                ["type"] = "select",
-                ["currentValue"] = "high",
-                ["options"] = new JsonArray(
-                    new JsonObject { ["value"] = "low", ["name"] = "Low" },
-                    new JsonObject { ["value"] = "high", ["name"] = "High" },
-                    new JsonObject { ["value"] = "xhigh", ["name"] = "Extra" }),
-            };
-            if (protocol >= 2)
-            {
-                session["configOptions"] = new JsonArray(new JsonObject
-                {
-                    ["configId"] = "model",
-                    ["name"] = "Model",
-                    ["category"] = "model",
-                    ["type"] = "select",
-                    ["currentValue"] = "gemini-fast",
-                    ["options"] = new JsonArray(
-                        new JsonObject { ["value"] = "gemini-fast", ["name"] = "Gemini Fast" },
-                        new JsonObject { ["value"] = "gemini-pro", ["name"] = "Gemini Pro" }),
-                }, thinking);
+                Console.Error.WriteLine($"fake agent: resumed {resumed}");
+                Reply(id, BuildSession(resumed, parameters));
             }
             else
             {
-                session["models"] = new JsonObject
-                {
-                    ["currentModelId"] = "gemini-fast",
-                    ["availableModels"] = new JsonArray(
-                        new JsonObject { ["modelId"] = "gemini-fast", ["name"] = "Gemini Fast" },
-                        new JsonObject { ["modelId"] = "gemini-pro", ["name"] = "Gemini Pro" }),
-                };
-                session["configOptions"] = new JsonArray(thinking);
+                Error(id, -32602, $"Session not found: {resumed}");
             }
 
-            Reply(id, session);
             break;
 
         case "session/set_model":
@@ -228,6 +231,63 @@ while (await reader.ReadLineAsync() is { } line)
 
             break;
     }
+}
+
+JsonObject BuildSession(string sessionId, JsonObject parameters)
+{
+    var session = new JsonObject { ["sessionId"] = sessionId };
+    if ((string?)parameters["_meta"]?["antigravity"]?["systemPrompt"]?["append"] is { } appended)
+    {
+        instructions[(string)session["sessionId"]!] = appended;
+    }
+
+    session["modes"] = new JsonObject
+    {
+        ["currentModeId"] = "default",
+        ["availableModes"] = new JsonArray(
+            new JsonObject { ["id"] = "default", ["name"] = "Default" },
+            new JsonObject { ["id"] = "accept-edits", ["name"] = "Accept edits" },
+            new JsonObject { ["id"] = "auto", ["name"] = "Auto" },
+            new JsonObject { ["id"] = "plan", ["name"] = "Plan" }),
+    };
+    var thinking = new JsonObject
+    {
+        ["id"] = "thought_level",
+        ["name"] = "Thinking Level",
+        ["category"] = "thought_level",
+        ["type"] = "select",
+        ["currentValue"] = "high",
+        ["options"] = new JsonArray(
+            new JsonObject { ["value"] = "low", ["name"] = "Low" },
+            new JsonObject { ["value"] = "high", ["name"] = "High" },
+            new JsonObject { ["value"] = "xhigh", ["name"] = "Extra" }),
+    };
+    if (protocol >= 2)
+    {
+        session["configOptions"] = new JsonArray(new JsonObject
+        {
+            ["configId"] = "model",
+            ["name"] = "Model",
+            ["category"] = "model",
+            ["type"] = "select",
+            ["currentValue"] = "gemini-fast",
+            ["options"] = new JsonArray(
+                new JsonObject { ["value"] = "gemini-fast", ["name"] = "Gemini Fast" },
+                new JsonObject { ["value"] = "gemini-pro", ["name"] = "Gemini Pro" }),
+        }, thinking);
+    }
+    else
+    {
+        session["models"] = new JsonObject
+        {
+            ["currentModelId"] = "gemini-fast",
+            ["availableModels"] = new JsonArray(
+                new JsonObject { ["modelId"] = "gemini-fast", ["name"] = "Gemini Fast" },
+                new JsonObject { ["modelId"] = "gemini-pro", ["name"] = "Gemini Pro" }),
+        };
+        session["configOptions"] = new JsonArray(thinking);
+    }
+    return session;
 }
 
 async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
@@ -308,6 +368,12 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             {
                 Chunk(sessionId, "\nThe command ran.");
             }
+        }
+
+        if (text.Contains("BADKEY"))
+        {
+            // With an invalid API key, Antigravity accepts the sign-in and reports the rejection in the answer.
+            Chunk(sessionId, "\n\u26a0 agent executor error: generating and executing: Error 400, Message: API key not valid. Please pass a valid API key., Status: INVALID_ARGUMENT, reason:API_KEY_INVALID");
         }
 
         if (text.Contains("OUTAGE"))

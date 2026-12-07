@@ -241,7 +241,7 @@ public sealed class McpServer
         {
             await _client.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is FileNotFoundException or TimeoutException or IOException or NotSupportedException or JsonRpcException)
+        catch (Exception ex) when (ex is FileNotFoundException or TimeoutException or IOException or NotSupportedException or JsonRpcException or AuthenticationRequiredException)
         {
             failure = ex.Message;
         }
@@ -256,7 +256,10 @@ public sealed class McpServer
             text.AppendLine($"Agent: {_client.AgentDescription}, running from {_client.AgentPath}");
             text.AppendLine($"ACP protocol version: {_client.ProtocolVersion}");
             List<string> methods = [.. (_client.InitializeResult.Arr("authMethods") ?? []).Select(m => m.Str("methodId") ?? m.Str("id") ?? "?")];
-            text.AppendLine($"Sign-in methods offered: {(methods.Count == 0 ? "none listed" : string.Join(", ", methods))} (configured: {_settings.AuthMethod})");
+            text.AppendLine($"Sign-in methods offered: {(methods.Count == 0 ? "none listed" : string.Join(", ", methods))} (configured: {_settings.AuthMethod}{(_settings.ApiKey is null ? "" : ", with the key in GEMINI_SIDEKICK_API_KEY")})");
+            text.AppendLine(_client.CanResumeSessions
+                ? $"Sessions: resumable after a restart{(_settings.StateDirectory is null ? ", but the list of sessions isn't kept, because GEMINI_SIDEKICK_STATE_DIR is 'none'" : "")}"
+                : "Sessions: the agent can't resume them, so they end when the server or the agent restarts");
             text.AppendLine("The sign-in state is checked when a task starts.");
         }
 

@@ -64,7 +64,7 @@ public static class ToolCatalog
                     },
                     "sessionId": {
                       "type": "string",
-                      "description": "The session of an earlier task, to send a follow-up that keeps Gemini's conversation context. Omit it to start a new conversation."
+                      "description": "The session of an earlier task, to send a follow-up that keeps Gemini's conversation context. Works after a restart of the server too, for sessions that this server started. Omit it to start a new conversation."
                     },
                     "mode": {
                       "type": "string",

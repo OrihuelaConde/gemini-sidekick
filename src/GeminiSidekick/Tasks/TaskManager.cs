@@ -15,6 +15,7 @@ public sealed class TaskManager
     private readonly Settings _settings;
     private readonly ConcurrentDictionary<string, DelegatedTask> _tasks = new();
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
+    private readonly SessionStore _store;
     private int _nextTask;
 
     /// <summary>Initializes a new instance of the <see cref="TaskManager"/> class.</summary>
@@ -24,6 +25,7 @@ public sealed class TaskManager
     {
         _client = client;
         _settings = settings;
+        _store = new SessionStore(settings.StateDirectory);
         client.UpdateHandler = OnUpdate;
         client.PermissionHandler = OnPermissionRequest;
         client.DisconnectedHandler = OnDisconnected;
@@ -57,7 +59,7 @@ public sealed class TaskManager
         {
             if (!_sessions.TryGetValue(sessionId, out session!))
             {
-                throw new TaskRequestException($"Unknown sessionId '{sessionId}'. Sessions end when the server or the agent restarts. Omit sessionId to start a new conversation.");
+                session = await ResumeAsync(sessionId, notes, cancellationToken).ConfigureAwait(false);
             }
 
             if (session.Current is { State: TaskState.Running } running)
@@ -133,6 +135,7 @@ public sealed class TaskManager
         }
 
         session.Permission = permission ?? session.Permission ?? _settings.DefaultPermission;
+        _store.Save(new StoredSession(session.Id, session.WorkingDirectory, session.Permission.Value, session.Model, session.Thinking));
 
         if (_settings.AgentDataDirectory is null && session.Permission != PermissionLevel.FullAccess)
         {
@@ -191,6 +194,45 @@ public sealed class TaskManager
 
         // An agent that ignores the cancellation must not keep the task open forever.
         task.Finish(TaskState.Cancelled, "cancelled", null);
+    }
+
+    /// <summary>Resumes a session that the server started before the server or the agent restarted.</summary>
+    private async Task<Session> ResumeAsync(string sessionId, List<string> notes, CancellationToken cancellationToken)
+    {
+        if (_store.Find(sessionId) is not { } stored)
+        {
+            throw new TaskRequestException($"Unknown sessionId '{sessionId}'. Gemini Sidekick continues only sessions that it started. Omit sessionId to start a new conversation.");
+        }
+
+        JsonObject info;
+        try
+        {
+            info = await _client.ResumeSessionAsync(stored.Id, stored.WorkingDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NotSupportedException)
+        {
+            throw new TaskRequestException($"Session '{sessionId}' ended when the server or the agent restarted, and this agent can't resume sessions. Omit sessionId to start a new conversation.");
+        }
+        catch (JsonRpcException ex) when (ex.Code != JsonRpcException.MethodNotFound)
+        {
+            throw new TaskRequestException($"The agent couldn't resume session '{sessionId}' ({ex.Message}). Omit sessionId to start a new conversation.");
+        }
+        catch (JsonRpcException)
+        {
+            throw new TaskRequestException($"Session '{sessionId}' ended when the server or the agent restarted, and this agent can't resume sessions. Omit sessionId to start a new conversation.");
+        }
+
+        var session = new Session(stored.Id, stored.WorkingDirectory, info)
+        {
+            Permission = stored.Permission,
+            Model = stored.Model,
+            Thinking = stored.Thinking,
+        };
+        session = _sessions.GetOrAdd(session.Id, session);
+        KnownModels = AcpClient.DescribeModels(info);
+        notes.Add("Gemini Sidekick resumed this session, which started before the server or the agent restarted. Gemini keeps the conversation so far.");
+        Log.Info($"Resumed session {session.Id} in {session.WorkingDirectory}.");
+        return session;
     }
 
     private static string Shorten(List<string> items)
@@ -286,7 +328,9 @@ public sealed class TaskManager
                 if (state == TaskState.Completed && task.ServiceError() is { } serviceError)
                 {
                     state = TaskState.Failed;
-                    error = $"Antigravity's service returned an error instead of an answer: {serviceError} Try again, or pick another model.";
+                    error = serviceError.Contains("API_KEY_INVALID", StringComparison.Ordinal) || serviceError.Contains("API key not valid", StringComparison.OrdinalIgnoreCase)
+                        ? $"Antigravity's service rejected the Gemini API key: {serviceError} Check the key in GEMINI_SIDEKICK_API_KEY, or unset it to use the Google sign-in."
+                        : $"Antigravity's service returned an error instead of an answer: {serviceError} Try again, or pick another model.";
                 }
 
                 // Antigravity ends the turn without a word when it is denied an operation, even in the middle of

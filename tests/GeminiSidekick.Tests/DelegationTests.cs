@@ -564,4 +564,109 @@ public sealed class DelegationTests
     {
         Assert.Equal(expected, GeminiSidekick.Acp.AcpClient.IsAuthenticationError(code, message));
     }
+
+    [Fact]
+    public async Task ResumesASessionAfterTheServerRestarts()
+    {
+        string state = Directory.CreateTempSubdirectory("gemini-sidekick-state").FullName;
+        try
+        {
+            var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_STATE_DIR"] = state };
+            await using (McpHarness first = await McpHarness.StartAsync("--protocol 1 --resumable", environment))
+            {
+                (string started, _) = await first.CallAsync("gemini_delegate", new JsonObject { ["task"] = "first turn", ["cwd"] = WorkingDirectory, ["permission"] = "accept-edits" });
+                Assert.Contains("Session: sess-1", started);
+            }
+
+            await using McpHarness second = await McpHarness.StartAsync("--protocol 1 --resumable", environment);
+            (string resumed, bool isError) = await second.CallAsync("gemini_delegate", new JsonObject { ["task"] = "second turn", ["sessionId"] = "sess-1" });
+            Assert.False(isError, resumed);
+            Assert.Contains("COMPLETED", resumed);
+            Assert.Contains("Session: sess-1", resumed);
+            Assert.Contains("Permission: accept-edits", resumed);
+            Assert.Contains("resumed this session", resumed);
+            Assert.Contains("second turn", resumed);
+
+            // The agent would resume any session, but the server continues only the ones that it started.
+            (string foreign, bool foreignError) = await second.CallAsync("gemini_delegate", new JsonObject { ["task"] = "x", ["sessionId"] = "sess-99" });
+            Assert.True(foreignError);
+            Assert.Contains("continues only sessions that it started", foreign);
+
+            (string status, _) = await second.CallAsync("gemini_status", []);
+            Assert.Contains("Sessions: resumable after a restart", status);
+        }
+        finally
+        {
+            Directory.Delete(state, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExplainsThatAnAgentWithoutResumeCannotContinueAnOldSession()
+    {
+        string state = Directory.CreateTempSubdirectory("gemini-sidekick-state").FullName;
+        try
+        {
+            var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_STATE_DIR"] = state };
+            await using (McpHarness first = await McpHarness.StartAsync("--protocol 1", environment))
+            {
+                await first.CallAsync("gemini_delegate", new JsonObject { ["task"] = "first turn", ["cwd"] = WorkingDirectory });
+            }
+
+            await using McpHarness second = await McpHarness.StartAsync("--protocol 1", environment);
+            (string text, bool isError) = await second.CallAsync("gemini_delegate", new JsonObject { ["task"] = "again", ["sessionId"] = "sess-1" });
+            Assert.True(isError);
+            Assert.Contains("this agent can't resume sessions", text);
+        }
+        finally
+        {
+            Directory.Delete(state, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SignsInWithAnApiKey()
+    {
+        var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_API_KEY"] = "test-key-123" };
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1 --api-key", environment);
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory });
+        Assert.False(isError, text);
+        Assert.Contains("COMPLETED", text);
+
+        (string status, _) = await mcp.CallAsync("gemini_status", []);
+        Assert.Contains("configured: gemini-api-key, with the key in GEMINI_SIDEKICK_API_KEY", status);
+        Assert.DoesNotContain("test-key-123", status);
+    }
+
+    [Fact]
+    public async Task ReportsARejectedApiKeyWithoutShowingIt()
+    {
+        var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_API_KEY"] = "secret-key-456" };
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1 --api-key", environment);
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory });
+        Assert.True(isError);
+        Assert.Contains("rejected the sign-in with method 'gemini-api-key'", text);
+        Assert.Contains("[API key]", text);
+        Assert.DoesNotContain("secret-key-456", text);
+    }
+
+    [Fact]
+    public async Task ReportsAnInvalidApiKeyThatTheServiceRejects()
+    {
+        var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_API_KEY"] = "test-key-123" };
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1 --api-key", environment);
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "BADKEY", ["cwd"] = WorkingDirectory });
+        Assert.Contains("FAILED", text);
+        Assert.Contains("rejected the Gemini API key", text);
+    }
+
+    [Fact]
+    public async Task RejectsASignInMethodThatTheAgentDoesNotOffer()
+    {
+        var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_AUTH_METHOD"] = "agent-platform" };
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", environment);
+        (string text, bool isError) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory });
+        Assert.True(isError);
+        Assert.Contains("doesn't offer that sign-in method", text);
+    }
 }

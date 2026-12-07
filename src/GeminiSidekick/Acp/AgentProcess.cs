@@ -177,14 +177,7 @@ public sealed class AgentProcess : IDisposable
             return null;
         }
 
-        // The agent finds its home directory through the environment, so do the same.
-        string? home = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
-        if (string.IsNullOrEmpty(home))
-        {
-            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        }
-
-        string directory = Path.Combine(home, ".gemini", name);
+        string directory = DataDirectoryPath(name)!;
         string path = Path.Combine(directory, "settings.json");
         try
         {
@@ -214,6 +207,26 @@ public sealed class AgentProcess : IDisposable
         }
     }
 
+    /// <summary>Gets the full path of an agent data directory under <c>~/.gemini</c>.</summary>
+    /// <param name="name">The name of the directory.</param>
+    /// <returns>The path, or <see langword="null"/> if the name isn't one that the server can manage.</returns>
+    public static string? DataDirectoryPath(string name)
+    {
+        if (!IsOwnDataDirectoryName(name))
+        {
+            return null;
+        }
+
+        // The agent finds its home directory through the environment, so do the same.
+        string? home = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
+        if (string.IsNullOrEmpty(home))
+        {
+            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        return Path.Combine(home, ".gemini", name);
+    }
+
     /// <summary>Tells whether a name is a plain folder name that Antigravity doesn't use for its own data.</summary>
     /// <param name="name">The directory name to check.</param>
     /// <returns><see langword="true"/> if the server can manage a directory with that name.</returns>
@@ -238,9 +251,10 @@ public sealed class AgentProcess : IDisposable
     /// <summary>Starts the agent process with redirected standard streams.</summary>
     /// <param name="command">The command name or path of the agent executable.</param>
     /// <param name="arguments">The arguments to pass to the executable.</param>
+    /// <param name="environment">Environment variables to set for the agent only, in addition to the server's own.</param>
     /// <returns>The running process.</returns>
     /// <exception cref="FileNotFoundException">The command isn't found.</exception>
-    public static AgentProcess Start(string command, IReadOnlyList<string> arguments)
+    public static AgentProcess Start(string command, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment = null)
     {
         string path = Locate(command)
             ?? throw new FileNotFoundException($"Could not find '{command}' on PATH. Install the Antigravity CLI (https://antigravity.google/docs/getting-started?tab=cli), or set GEMINI_SIDEKICK_AGY_PATH to the full path of its executable.");
@@ -256,6 +270,11 @@ public sealed class AgentProcess : IDisposable
             StandardErrorEncoding = new System.Text.UTF8Encoding(false),
             StandardInputEncoding = new System.Text.UTF8Encoding(false),
         };
+
+        foreach ((string name, string value) in environment ?? new Dictionary<string, string>())
+        {
+            info.Environment[name] = value;
+        }
 
         string extension = Path.GetExtension(path).ToLowerInvariant();
         bool viaShell = OperatingSystem.IsWindows() && extension is ".cmd" or ".bat";
