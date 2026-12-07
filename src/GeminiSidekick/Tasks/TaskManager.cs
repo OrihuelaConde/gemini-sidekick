@@ -185,6 +185,7 @@ public sealed class TaskManager
             return;
         }
 
+        task.RequestCancel();
         await _client.CancelAsync(task.SessionId).ConfigureAwait(false);
         await Task.WhenAny(task.Completion, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
 
@@ -238,49 +239,119 @@ public sealed class TaskManager
             : throw new TaskRequestException($"The working directory '{directory}' doesn't exist.");
     }
 
+    /// <summary>
+    /// The number of times that the server resumes a turn that the agent ended on a denied operation. The last
+    /// time, the server asks for the final answer instead of more work.
+    /// </summary>
+    public const int MaxResumes = 3;
+
     private async Task RunAsync(DelegatedTask task, string text)
     {
-        try
+        double inputTokens = 0, outputTokens = 0;
+        int turns = 0;
+
+        // The usage note goes in before the task finishes, because a waiting caller renders it right away.
+        void Finish(TaskState state, string? stopReason, string? error)
         {
-            JsonObject outcome = await _client.PromptAsync(task.SessionId, text, CancellationToken.None).ConfigureAwait(false);
-            string stopReason = outcome.Str("stopReason") ?? "end_turn";
-            string? error = outcome["error"] is { } node ? node.Str("message") ?? node.ToJsonString() : null;
-            TaskState state = stopReason switch
+            if (inputTokens > 0 || outputTokens > 0)
             {
-                "cancelled" => TaskState.Cancelled,
-                "error" or "refusal" => TaskState.Failed,
-                _ => TaskState.Completed,
-            };
-            if (outcome.Obj("usage") is { } usage && usage.Num("inputTokens") is { } input && usage.Num("outputTokens") is { } output)
-            {
-                task.AddNote($"Token usage: {input:0} input, {output:0} output.");
-            }
-
-            // Antigravity reports a failure of its service as the text of the answer, and ends the turn normally.
-            if (state == TaskState.Completed && task.ServiceError() is { } serviceError)
-            {
-                state = TaskState.Failed;
-                error = $"Antigravity's service returned an error instead of an answer: {serviceError} Try again, or pick another model.";
-            }
-
-            // Antigravity ends the turn without a word when it is denied an operation, so the task did nothing useful.
-            if (state == TaskState.Completed && task.StoppedOnDenial())
-            {
-                state = TaskState.Failed;
-                error = "Gemini stopped after the denied operation and wrote no answer, so the task is incomplete. "
-                    + "Rephrase the task so that it fits the permission level, or raise the level if the user agrees.";
+                task.AddNote($"Token usage: {inputTokens:0} input, {outputTokens:0} output{(turns > 1 ? $", in {turns} turns" : "")}.");
             }
 
             task.Finish(state, stopReason, error);
         }
+
+        try
+        {
+            while (true)
+            {
+                task.BeginTurn();
+                turns++;
+                JsonObject outcome = await _client.PromptAsync(task.SessionId, text, CancellationToken.None).ConfigureAwait(false);
+                string stopReason = outcome.Str("stopReason") ?? "end_turn";
+                string? error = outcome["error"] is { } node ? node.Str("message") ?? node.ToJsonString() : null;
+                TaskState state = stopReason switch
+                {
+                    "cancelled" => TaskState.Cancelled,
+                    "error" or "refusal" => TaskState.Failed,
+                    _ => TaskState.Completed,
+                };
+                if (outcome.Obj("usage") is { } usage && usage.Num("inputTokens") is { } input && usage.Num("outputTokens") is { } output)
+                {
+                    inputTokens += input;
+                    outputTokens += output;
+                }
+
+                // Antigravity reports a failure of its service as the text of the answer, and ends the turn normally.
+                if (state == TaskState.Completed && task.ServiceError() is { } serviceError)
+                {
+                    state = TaskState.Failed;
+                    error = $"Antigravity's service returned an error instead of an answer: {serviceError} Try again, or pick another model.";
+                }
+
+                // Antigravity ends the turn without a word when it is denied an operation, even in the middle of
+                // the work. The server tells it why and asks it to go on, a few times.
+                if (state == TaskState.Completed && task.EndedOnDenial())
+                {
+                    if (task.Resumes < MaxResumes && !task.CancelRequested && task.State == TaskState.Running)
+                    {
+                        task.CountResume();
+                        Log.Info($"{task.Id}: the agent stopped on a denied operation. Resuming the turn ({task.Resumes} of {MaxResumes}).");
+                        text = ContinuationPrompt(task, final: task.Resumes == MaxResumes);
+                        continue;
+                    }
+
+                    state = TaskState.Failed;
+                    error = (task.Resumes == 0
+                            ? "Gemini stopped after the denied operation and didn't finish the task. "
+                            : $"Gemini stopped after a denied operation again, after the server had asked it {task.Resumes} times to continue without such operations, so the task is incomplete. ")
+                        + $"To continue, call gemini_delegate with sessionId \"{task.SessionId}\" and ask Gemini to finish without those operations: the session keeps what Gemini already read. "
+                        + "Or rephrase the task so that it fits the permission level, or raise the level if the user agrees.";
+                }
+
+                Finish(state, stopReason, error);
+                break;
+            }
+        }
         catch (JsonRpcException ex)
         {
-            task.Finish(TaskState.Failed, null, $"The agent returned an error: {ex.Message} (code {ex.Code}).");
+            Finish(TaskState.Failed, null, $"The agent returned an error: {ex.Message} (code {ex.Code}).");
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
         {
-            task.Finish(TaskState.Failed, null, ex.Message);
+            Finish(TaskState.Failed, null, ex.Message);
         }
+    }
+
+    /// <summary>Writes the prompt that resumes a turn that the agent ended on a denied operation.</summary>
+    /// <param name="task">The task, with the denials of the turn that ended.</param>
+    /// <param name="final">Whether to ask for the final answer instead of more work.</param>
+    /// <returns>The prompt.</returns>
+    private static string ContinuationPrompt(DelegatedTask task, bool final)
+    {
+        var text = new System.Text.StringBuilder();
+        string level = Settings.PermissionName(task.Permission);
+        List<(string Title, string? Reason)> denials = [.. task.DenialsThisTurn().TakeLast(5)];
+        text.AppendLine($"The server that runs this task denied the following {(denials.Count == 1 ? "operation" : "operations")} because of the task's '{level}' permission level:");
+        foreach ((string title, string? reason) in denials)
+        {
+            text.AppendLine($"- {title}{(reason is null ? "" : $": {reason}")}.");
+        }
+
+        text.AppendLine();
+        if (final)
+        {
+            text.Append("This happened several times in a row. Don't run any more commands. Write your final answer now, with what you have found so far, and say what you couldn't check and why.");
+        }
+        else
+        {
+            text.Append("The task isn't over. Continue it without that operation: use a form that the permission level accepts, or another way to get the same information, ")
+                .Append("and if there is none, describe what you would have done. When you're done, write your final answer.")
+                .AppendLine().AppendLine()
+                .Append(PermissionPolicy.Instructions(task.Permission));
+        }
+
+        return text.ToString();
     }
 
     private void OnUpdate(string sessionId, JsonObject update)
@@ -315,30 +386,52 @@ public sealed class TaskManager
         // The agent explores with the shell, so a command that only reads is allowed at every level.
         string? commandLine = toolCall.Obj("rawInput").Str("CommandLine") ?? toolCall.Obj("args").Str("CommandLine")
             ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command");
-        bool allow = PermissionPolicy.Allows(task.Permission, kind)
-            || (kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine, task.WorkingDirectory));
-
-        const string OutsideNote = "Gemini asked to read a file outside the working directory, which only the full-access level allows. "
-            + "To let it read there, use that folder as cwd or delegate with full-access.";
-        if (!allow && kind == "execute" && PermissionPolicy.IsReadOnlyCommand(commandLine))
+        bool allow = PermissionPolicy.Allows(task.Permission, kind);
+        string? reason = null;
+        if (!allow && kind == "execute")
         {
-            task.AddNote(OutsideNote);
+            CommandVerdict verdict = commandLine is null
+                ? CommandVerdict.Rejected("the server didn't receive the command line, so it can't tell whether the command only reads")
+                : PermissionPolicy.CheckCommand(commandLine, task.WorkingDirectory);
+            allow = verdict.Allowed;
+            reason = verdict.Reason;
+            if (verdict.OutsideWorkingDirectory)
+            {
+                task.AddNote(OutsideNote);
+            }
+        }
+        else if (!allow)
+        {
+            reason = $"the '{Settings.PermissionName(task.Permission)}' level doesn't allow {DescribeKind(kind)}";
         }
 
         // What the agent reads goes to its provider, so only full-access reads outside the working directory.
         // The agent's own data directory, where it keeps its plans and the user's skills, stays readable.
         if (allow && task.Permission != PermissionLevel.FullAccess && kind is "read" or "search"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).Any(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path)))
+            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path)) is { } outside)
         {
             allow = false;
+            reason = $"the path '{outside}' is outside the working directory, and only the full-access level reads there";
             task.AddNote(OutsideNote);
         }
 
-
-        task.RecordPermission(toolCallId, title, kind, allow);
-        Log.Info($"{task.Id}: {(allow ? "allowed" : "denied")} [{kind}] {title}");
+        task.RecordPermission(toolCallId, title, kind, allow, reason);
+        Log.Info($"{task.Id}: {(allow ? "allowed" : "denied")} [{kind}] {title}{(reason is null ? "" : $" ({reason})")}");
         return PermissionPolicy.SelectOption(options, allow);
     }
+
+    private const string OutsideNote = "Gemini asked to read a file outside the working directory, which only the full-access level allows. "
+        + "To let it read there, use that folder as cwd or delegate with full-access.";
+
+    private static string DescribeKind(string kind) => kind switch
+    {
+        "edit" => "file edits",
+        "delete" => "deleting files",
+        "move" => "moving files",
+        "execute" => "this command",
+        "fetch" => "web fetches",
+        _ => "this operation",
+    };
 
     private static IEnumerable<string> RequestedPaths(JsonObject? toolCall)
     {

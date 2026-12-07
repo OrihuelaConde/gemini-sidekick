@@ -11,6 +11,7 @@
 //   CMD[x] asks permission to run the shell command x, with the command line in rawInput as Antigravity sends it.
 //   READ[x] asks permission to read the file x, with the path in locations as Antigravity sends it.
 //   QUIET[x] asks permission to run the shell command x, and says nothing if the answer is no.
+//   STUBBORN[x] works like QUIET[x] in this turn and in every later turn of the session.
 //   OUTAGE answers with a service error, as Antigravity does when its backend fails.
 //   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
 //   RULES  reports the system instructions that the session received.
@@ -48,6 +49,8 @@ var cancellations = new ConcurrentDictionary<string, CancellationTokenSource>();
 var instructions = new ConcurrentDictionary<string, string>();
 var modes = new ConcurrentDictionary<string, string>();
 var levels = new ConcurrentDictionary<string, string>();
+var stubborn = new ConcurrentDictionary<string, string>();
+int attempts = 0;
 int protocol = 1;
 bool authenticated = false;
 int sessions = 0;
@@ -243,7 +246,25 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
 
     try
     {
-        if (!text.Contains("QUIET["))
+        int stubbornStart = text.IndexOf("STUBBORN[", StringComparison.Ordinal);
+        if (stubbornStart >= 0)
+        {
+            stubborn[sessionId] = text[(stubbornStart + 9)..text.LastIndexOf(']')];
+        }
+
+        if (stubborn.TryGetValue(sessionId, out string? stubbornCommand))
+        {
+            // Every turn asks for the same command, and says nothing if the answer is no.
+            string callId = $"call-stubborn-{Interlocked.Increment(ref attempts)}";
+            if (await AskAsync(sessionId, callId, stubbornCommand, "execute", null, stubbornCommand))
+            {
+                Chunk(sessionId, "The command ran.");
+            }
+
+            text = "";
+        }
+
+        if (!text.Contains("QUIET[") && text.Length > 0)
         {
             Chunk(sessionId, "Echo: ");
             Chunk(sessionId, text);

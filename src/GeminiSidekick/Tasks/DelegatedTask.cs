@@ -34,6 +34,12 @@ public sealed class ToolCallRecord
     /// <summary>Gets or sets a value indicating whether the call ran although the permission level doesn't allow it.</summary>
     public bool Violation { get; set; }
 
+    /// <summary>Gets or sets why the server denied the call, or <see langword="null"/> if it didn't.</summary>
+    public string? DenialReason { get; set; }
+
+    /// <summary>Gets or sets the position of the denial in the task's sequence of events.</summary>
+    public long DeniedAt { get; set; }
+
     public List<string> Paths { get; } = [];
 }
 
@@ -52,6 +58,10 @@ public sealed partial class DelegatedTask
     private List<string> _plan = [];
     private string _activity = "Starting";
     private DateTime? _finished;
+    private long _sequence;
+    private long _lastTextAt;
+    private long _turnStartedAt;
+    private int _turn;
 
     public required string Id { get; init; }
 
@@ -149,7 +159,7 @@ public sealed partial class DelegatedTask
             switch (update.Str("sessionUpdate"))
             {
                 case "agent_message_chunk":
-                    AppendMessage(update.Str("messageId") ?? "", ContentText(update["content"]), replace: false);
+                    AppendMessage(MessageKey(update), ContentText(update["content"]), replace: false);
                     _activity = "Writing the answer";
                     break;
 
@@ -157,7 +167,7 @@ public sealed partial class DelegatedTask
                     // Version 2 can resend a whole message. The new content replaces the chunks received so far.
                     if (update["content"] is not null)
                     {
-                        AppendMessage(update.Str("messageId") ?? "", ContentText(update["content"]), replace: true);
+                        AppendMessage(MessageKey(update), ContentText(update["content"]), replace: true);
                     }
 
                     break;
@@ -198,7 +208,8 @@ public sealed partial class DelegatedTask
     /// <param name="title">The description of the operation.</param>
     /// <param name="kind">The ACP tool kind used for the decision.</param>
     /// <param name="allowed">The decision.</param>
-    public void RecordPermission(string? toolCallId, string title, string kind, bool allowed)
+    /// <param name="reason">Why the server denied the operation, if it did.</param>
+    public void RecordPermission(string? toolCallId, string title, string kind, bool allowed, string? reason = null)
     {
         lock (_gate)
         {
@@ -215,16 +226,58 @@ public sealed partial class DelegatedTask
 
             record.Denied = !allowed;
             record.Approved = allowed;
+            record.DenialReason = allowed ? null : reason;
+            record.DeniedAt = allowed ? 0 : ++_sequence;
         }
     }
 
-    /// <summary>Tells whether the agent was denied an operation and then ended the turn without an answer.</summary>
-    /// <returns><see langword="true"/> if the task has a denied operation and no output.</returns>
-    public bool StoppedOnDenial()
+    /// <summary>Marks the start of a prompt turn, so that the task can tell what happened in each turn.</summary>
+    public void BeginTurn()
     {
         lock (_gate)
         {
-            return _toolCalls.Values.Any(call => call.Denied) && _messages.All(m => m.Text.ToString().Trim().Length == 0);
+            _turn++;
+            _turnStartedAt = ++_sequence;
+        }
+    }
+
+    /// <summary>Gets the number of turns that the server resumed after the agent stopped on a denied operation.</summary>
+    public int Resumes { get; private set; }
+
+    /// <summary>Gets a value indicating whether the caller asked to cancel the task.</summary>
+    public bool CancelRequested { get; private set; }
+
+    /// <summary>Records that the caller asked to cancel the task, so that the server resumes no more turns.</summary>
+    public void RequestCancel() => CancelRequested = true;
+
+    /// <summary>Records that the server resumed the turn after a denial.</summary>
+    public void CountResume()
+    {
+        lock (_gate)
+        {
+            Resumes++;
+        }
+    }
+
+    /// <summary>Tells whether the agent ended the current turn on a denied operation, without writing anything after it.</summary>
+    /// <returns><see langword="true"/> if the last event of the turn that matters is a denial.</returns>
+    /// <remarks>Antigravity ends its turn without a word when it is denied an operation, even when it had more to do.</remarks>
+    public bool EndedOnDenial()
+    {
+        lock (_gate)
+        {
+            long lastDenial = _toolCalls.Values.Select(call => call.DeniedAt).DefaultIfEmpty(0).Max();
+            return lastDenial > _turnStartedAt && lastDenial > _lastTextAt;
+        }
+    }
+
+    /// <summary>Lists the operations denied in the current turn, with the reason for each.</summary>
+    /// <returns>The title and reason of each denied operation, oldest first.</returns>
+    public List<(string Title, string? Reason)> DenialsThisTurn()
+    {
+        lock (_gate)
+        {
+            return [.. _toolCalls.Values.Where(call => call.DeniedAt > _turnStartedAt).OrderBy(call => call.DeniedAt).Select(call => (call.Title, call.DenialReason))];
         }
     }
 
@@ -387,8 +440,16 @@ public sealed partial class DelegatedTask
     private static List<string> DescribeEntries(JsonArray? entries) =>
         [.. (entries ?? []).Select(entry => $"[{entry.Str("status") ?? "pending"}] {entry.Str("content")}")];
 
+    // Version 1 sends no message identifiers, so the turn keeps the answers of separate turns apart.
+    private string MessageKey(JsonObject update) => $"{_turn}:{update.Str("messageId")}";
+
     private void AppendMessage(string key, string text, bool replace)
     {
+        if (text.Trim().Length > 0)
+        {
+            _lastTextAt = ++_sequence;
+        }
+
         int index = _messages.FindIndex(m => m.Key == key);
         if (index < 0)
         {
@@ -528,10 +589,15 @@ public sealed partial class DelegatedTask
             text.AppendLine($"Denied by the '{Settings.PermissionName(Permission)}' permission level:");
             foreach (ToolCallRecord call in denied.Take(20))
             {
-                text.AppendLine($"- [{call.Kind}] {call.Title}");
+                text.AppendLine($"- [{call.Kind}] {call.Title}{(call.DenialReason is null ? "" : $" ({call.DenialReason})")}");
             }
 
-            text.AppendLine("If the task needs these operations, delegate it again with a broader permission level.");
+            if (Resumes > 0)
+            {
+                text.AppendLine($"Gemini stopped after a denial, so the server told it why and asked it to continue ({Resumes} {(Resumes == 1 ? "time" : "times")}).");
+            }
+
+            text.AppendLine("If the task needs these operations, delegate it again with a broader permission level, if the user agrees.");
         }
 
         if (State == TaskState.Running)

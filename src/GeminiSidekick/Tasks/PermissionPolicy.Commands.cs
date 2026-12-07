@@ -1,0 +1,754 @@
+using System.Text;
+
+namespace GeminiSidekick.Tasks;
+
+/// <summary>Holds the outcome of checking a shell command line against the read-only rules.</summary>
+/// <param name="Allowed"><see langword="true"/> if the line only reads, and only inside the working directory.</param>
+/// <param name="Reason">Why the line was rejected, written for the agent, or <see langword="null"/> if it was accepted.</param>
+/// <param name="OutsideWorkingDirectory">
+/// <see langword="true"/> if the line was rejected only because an argument can point outside the working directory.
+/// </param>
+public readonly record struct CommandVerdict(bool Allowed, string? Reason, bool OutsideWorkingDirectory)
+{
+    /// <summary>Gets the verdict for an accepted line.</summary>
+    public static CommandVerdict Accepted => new(true, null, false);
+
+    /// <summary>Creates the verdict for a rejected line.</summary>
+    /// <param name="reason">Why the line was rejected.</param>
+    /// <param name="outside">Whether the reason is a path outside the working directory.</param>
+    /// <returns>The verdict.</returns>
+    public static CommandVerdict Rejected(string reason, bool outside = false) => new(false, reason, outside);
+}
+
+public static partial class PermissionPolicy
+{
+    [System.Text.RegularExpressions.GeneratedRegex("%[A-Za-z_][A-Za-z0-9_()]*%")]
+    private static partial System.Text.RegularExpressions.Regex EnvironmentReference();
+
+    private static readonly HashSet<string> ReadOnlyCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ls", "dir", "tree", "pwd", "cd", "cat", "type", "head", "tail", "wc", "stat", "file", "which", "where", "echo",
+        "grep", "findstr", "rg", "find", "sort",
+        "get-childitem", "gci", "get-content", "gc", "select-string", "sls", "get-item", "test-path", "resolve-path",
+        "get-location", "set-location", "measure-object", "select-object", "sort-object", "where-object", "format-table", "format-list", "out-string",
+    };
+
+    private static readonly HashSet<string> ReadOnlyGitCommands = new(StringComparer.Ordinal)
+    {
+        "status", "diff", "log", "show", "ls-files", "ls-tree", "blame", "rev-parse", "describe", "shortlog", "grep", "cat-file",
+    };
+
+    // Commands whose arguments name properties or text, never files.
+    private static readonly HashSet<string> NoPathCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "echo", "pwd", "get-location", "measure-object", "select-object", "sort-object", "where-object", "format-table", "format-list", "out-string",
+    };
+
+    // Options that make an otherwise read-only command write a file or start another program.
+    private static readonly string[] UnsafeOptions =
+        ["--output", "--pre", "--ext-diff", "--textconv", "--open-files-in-pager", "--compress-program", "--hostname-bin", "-outfile", "-out"];
+
+    private static readonly string[] UnsafeFindPrefixes = ["-exec", "-ok", "-delete", "-fprint", "-fls"];
+
+    private enum Dialect
+    {
+        Posix,
+        PowerShell,
+    }
+
+    private readonly record struct Token(string Text, bool Expands);
+
+    /// <summary>Determines whether a shell command line only reads, so that it is safe at every permission level.</summary>
+    /// <param name="commandLine">The command line that the agent wants to run.</param>
+    /// <returns><see langword="true"/> if every command in the line is on the read-only list.</returns>
+    public static bool IsReadOnlyCommand(string? commandLine) => CheckCommand(commandLine, null).Allowed;
+
+    /// <summary>Determines whether a shell command line only reads, and only inside a directory.</summary>
+    /// <param name="commandLine">The command line that the agent wants to run.</param>
+    /// <param name="workingDirectory">
+    /// The directory that the paths in the command line must stay in, or <see langword="null"/> to accept any path.
+    /// </param>
+    /// <returns><see langword="true"/> if <see cref="CheckCommand"/> accepts the line.</returns>
+    public static bool IsReadOnlyCommand(string? commandLine, string? workingDirectory) => CheckCommand(commandLine, workingDirectory).Allowed;
+
+    /// <summary>Checks whether a shell command line only reads, and only inside a directory.</summary>
+    /// <param name="commandLine">The command line that the agent wants to run.</param>
+    /// <param name="workingDirectory">
+    /// The directory that the paths in the command line must stay in, or <see langword="null"/> to accept any path.
+    /// </param>
+    /// <returns>The verdict, with the reason for a rejection.</returns>
+    /// <remarks>
+    /// <para>
+    /// Antigravity has no tool to list or search files, and uses the shell for both. Without this check, a
+    /// read-only task could only read files whose paths it already knows. The check is deliberately
+    /// narrow: it rejects redirections, substitutions, script blocks, and any command or option that it
+    /// doesn't know.
+    /// </para>
+    /// <para>
+    /// The line is read twice, once as a POSIX shell reads it and once as PowerShell does, and both readings
+    /// must pass. A backslash escapes a quote in the first and not in the second, so a quote that only one of
+    /// them sees as text can't hide a separator from the check. Paths are checked in the reading of the shell
+    /// that runs on the system of the working directory.
+    /// </para>
+    /// <para>
+    /// The search pattern of grep, rg, git grep, findstr, and Select-String isn't a path, so a pattern such as
+    /// <c>\.Files</c> isn't mistaken for a folder at the root of the drive.
+    /// </para>
+    /// </remarks>
+    public static CommandVerdict CheckCommand(string? commandLine, string? workingDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine))
+        {
+            return CommandVerdict.Rejected("the command line is empty");
+        }
+
+        if (commandLine.IndexOfAny(['\n', '\r']) >= 0)
+        {
+            return CommandVerdict.Rejected("line breaks aren't accepted. Join commands with && or ; instead");
+        }
+
+        if (commandLine.Contains('`'))
+        {
+            return CommandVerdict.Rejected("backticks aren't accepted, because one shell runs what they enclose and another reads them as escapes");
+        }
+
+        if (commandLine.Contains("$(", StringComparison.Ordinal))
+        {
+            return CommandVerdict.Rejected("command substitutions ($( )) aren't accepted");
+        }
+
+        if (commandLine.IndexOfAny(['–', '—', '―', '‘', '’', '‚', '‛', '“', '”', '„']) >= 0)
+        {
+            return CommandVerdict.Rejected("typographic quotes and dashes aren't accepted, because PowerShell reads them as quotes and dashes. Use plain ASCII quotes and hyphens");
+        }
+
+        bool windows = workingDirectory is not null && IsWindowsPath(workingDirectory);
+        foreach (Dialect dialect in (Dialect[])[Dialect.Posix, Dialect.PowerShell])
+        {
+            if (Parse(commandLine, dialect, out string? error) is not { } commands)
+            {
+                return CommandVerdict.Rejected(error!);
+            }
+
+            bool checkPaths = workingDirectory is not null && windows == (dialect == Dialect.PowerShell);
+            foreach (List<Token> tokens in commands)
+            {
+                if (CheckSimpleCommand(tokens, checkPaths ? workingDirectory : null) is { } verdict)
+                {
+                    return verdict;
+                }
+            }
+        }
+
+        return CommandVerdict.Accepted;
+    }
+
+    private static bool IsWindowsPath(string path) =>
+        (path.Length >= 2 && char.IsAsciiLetter(path[0]) && path[1] == ':') || path.StartsWith(@"\\", StringComparison.Ordinal);
+
+    /// <summary>Splits a command line into its simple commands, and each command into its arguments without quotes.</summary>
+    /// <returns>The commands, or <see langword="null"/> if the line holds something that the check doesn't accept.</returns>
+    /// <remarks>
+    /// Separators and redirections inside quotes are text, which matters for search patterns such as
+    /// <c>"a|b"</c>. Anything that could make the shell read the line differently is rejected.
+    /// </remarks>
+    private static List<List<Token>>? Parse(string line, Dialect dialect, out string? error)
+    {
+        List<List<Token>> commands = [[]];
+        var token = new StringBuilder();
+        bool inToken = false;
+        bool expands = false;
+        char quote = '\0';
+        error = null;
+
+        void EndToken()
+        {
+            if (inToken)
+            {
+                commands[^1].Add(new Token(token.ToString(), expands));
+                token.Clear();
+                inToken = false;
+                expands = false;
+            }
+        }
+
+        bool StartsVariable(int index) =>
+            index + 1 < line.Length && (char.IsAsciiLetter(line[index + 1]) || line[index + 1] is '_' or '{');
+
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (quote == '\'')
+            {
+                if (c == '\'')
+                {
+                    quote = '\0';
+                }
+                else
+                {
+                    token.Append(c);
+                }
+
+                continue;
+            }
+
+            if (quote == '"')
+            {
+                if (c == '"')
+                {
+                    quote = '\0';
+                }
+                else if (dialect == Dialect.Posix && c == '\\' && i + 1 < line.Length && line[i + 1] is '"' or '\\' or '$')
+                {
+                    token.Append(line[++i]);
+                }
+                else
+                {
+                    expands |= c == '$' && StartsVariable(i);
+                    token.Append(c);
+                }
+
+                continue;
+            }
+
+            switch (c)
+            {
+                case '"' or '\'':
+                    quote = c;
+                    inToken = true;
+                    break;
+                case '\\' when dialect == Dialect.Posix:
+                    // A backslash at the end of the line stays a backslash.
+                    token.Append(i + 1 < line.Length ? line[++i] : c);
+                    inToken = true;
+                    break;
+                case '$' when dialect == Dialect.Posix && i + 1 < line.Length && line[i + 1] is '\'' or '"':
+                    error = "$'...' and $\"...\" quoting isn't accepted. Use plain quotes";
+                    return null;
+                case '^' when dialect == Dialect.PowerShell && i + 1 < line.Length && line[i + 1] == '"':
+                    error = "^\" isn't accepted, because the Windows command prompt reads it as an escaped quote";
+                    return null;
+                case ' ' or '\t':
+                    EndToken();
+                    break;
+                case '>' or '<':
+                    error = "redirections (> or <) aren't accepted. Read the output instead of saving it";
+                    return null;
+                case '{' or '}':
+                    error = "braces and script blocks ({ }) aren't accepted. In PowerShell, filter with Where-Object Path -notmatch 'text', or with Select-String -NotMatch, instead of a script block";
+                    return null;
+                case '(' or ')':
+                    error = "parentheses outside quotes aren't accepted, because the shell runs what they contain. Quote the argument that holds them";
+                    return null;
+                case '&' or '|' or ';':
+                    if (c != ';' && i + 1 < line.Length && line[i + 1] == c)
+                    {
+                        i++;
+                    }
+                    else if (c == '&')
+                    {
+                        error = "a single & isn't accepted, because it calls a program or starts a background job";
+                        return null;
+                    }
+
+                    EndToken();
+                    if (commands[^1].Count == 0)
+                    {
+                        error = "a separator (|, &&, ||, or ;) needs a command on each side";
+                        return null;
+                    }
+
+                    commands.Add([]);
+                    break;
+                default:
+                    expands |= c == '$' && StartsVariable(i);
+                    token.Append(c);
+                    inToken = true;
+                    break;
+            }
+        }
+
+        if (quote != '\0')
+        {
+            error = dialect == Dialect.PowerShell && line.Contains("\\\"", StringComparison.Ordinal)
+                ? "the quotes don't close in PowerShell, where a backslash doesn't escape a double quote. Put a pattern that contains double quotes in single quotes, or escape each of its double quotes in both shells, as in \"a\\\"b\\\"c\""
+                : "a quote isn't closed";
+            return null;
+        }
+
+        EndToken();
+        if (commands[^1].Count == 0)
+        {
+            error = "a separator (|, &&, ||, or ;) needs a command on each side";
+            return null;
+        }
+
+        return commands;
+    }
+
+    private static CommandVerdict? CheckSimpleCommand(List<Token> tokens, string? workingDirectory)
+    {
+        string written = tokens[0].Text;
+        string name = (written.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? written[..^4] : written).ToLowerInvariant();
+        List<Token> arguments = tokens[1..];
+
+        if (name == "git")
+        {
+            // The subcommand must come first, which also rejects global options such as -c and -C.
+            if (arguments.Count == 0 || !ReadOnlyGitCommands.Contains(arguments[0].Text))
+            {
+                return CommandVerdict.Rejected(arguments.Count > 0 && arguments[0].Text.StartsWith('-')
+                    ? $"git options such as '{arguments[0].Text}' aren't accepted before the subcommand"
+                    : $"'git {(arguments.Count > 0 ? arguments[0].Text : "")}' isn't a read-only git command");
+            }
+
+            name = "git " + arguments[0].Text;
+            arguments = arguments[1..];
+        }
+        else if (!ReadOnlyCommands.Contains(name))
+        {
+            return CommandVerdict.Rejected($"'{written}' isn't on the list of read-only commands");
+        }
+
+        if (UnsafeArgument(name, arguments) is { } option)
+        {
+            return CommandVerdict.Rejected($"the option '{option}' can write a file or start another program");
+        }
+
+        return workingDirectory is null ? null : OutsideArgument(name, arguments, workingDirectory);
+    }
+
+    private static string? UnsafeArgument(string name, List<Token> arguments)
+    {
+        foreach (Token argument in arguments)
+        {
+            string text = argument.Text;
+            if (UnsafeOptions.Any(option => text.Equals(option, StringComparison.OrdinalIgnoreCase) || text.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase)))
+            {
+                return text;
+            }
+
+            bool unsafeOption = name switch
+            {
+                "find" => UnsafeFindPrefixes.Any(prefix => text.StartsWith(prefix, StringComparison.Ordinal)),
+
+                // GNU sort -o and tree -o write the output to a file, also inside a group such as -uo.
+                // Windows sort writes a file with /o and temporary files where /t says.
+                "sort" => ShortGroupHas(text, 'o', flags: "bdfghimMnrRscCuVz", values: "ktTS")
+                    || text.StartsWith("/o", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/t", StringComparison.OrdinalIgnoreCase),
+                "tree" => ShortGroupHas(text, 'o', flags: "adlfxRiIshugDFqNQpvtcUrCASnXJ", values: "LPIHT"),
+
+                // git grep -O opens the matching files with a program, and takes the program in the same argument.
+                "git grep" => ShortGroupHas(text, 'O', flags: "aiIwvhHlLzcnopqWFEGPr0123456789", values: "efABCm"),
+                _ => false,
+            };
+            if (unsafeOption)
+            {
+                return text;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Determines whether a group of short options, such as <c>-uo</c>, holds an option.</summary>
+    /// <remarks>The scan stops at an option that takes a value, because the rest of the group is that value.</remarks>
+    private static bool ShortGroupHas(string text, char option, string flags, string values)
+    {
+        if (text.Length < 2 || text[0] != '-' || text[1] == '-')
+        {
+            return false;
+        }
+
+        foreach (char c in text.AsSpan(1))
+        {
+            if (c == option)
+            {
+                return true;
+            }
+
+            if (values.Contains(c) || !flags.Contains(c))
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static CommandVerdict? OutsideArgument(string name, List<Token> arguments, string workingDirectory)
+    {
+        // Only the Windows console tools take "/s" switches, which look like paths elsewhere.
+        bool windowsDirectory = IsWindowsPath(workingDirectory);
+        bool windows = windowsDirectory || name is "findstr" or "dir" or "tree" or "where" or "sort" or "type";
+        HashSet<int> patterns = PatternArguments(name, arguments, out List<string> attachedFiles);
+        bool noPaths = NoPathCommands.Contains(name);
+
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            string token = arguments[i].Text;
+            if (arguments[i].Expands)
+            {
+                return CommandVerdict.Rejected($"the argument '{token}' uses a variable, which can point outside the working directory. Write the path relative to the working directory instead", outside: true);
+            }
+
+            if (noPaths || patterns.Contains(i))
+            {
+                continue;
+            }
+
+            // Home and environment references resolve to places that the text doesn't show.
+            if (token.StartsWith('~') || (windowsDirectory && EnvironmentReference().IsMatch(token)))
+            {
+                return CommandVerdict.Rejected($"the argument '{token}' refers to the home directory or an environment variable, which can point outside the working directory. Write the path relative to the working directory instead", outside: true);
+            }
+
+            // Options can carry a path as "--name=path" or "-Name:path", and PowerShell takes lists as "a,b".
+            int separator = token.StartsWith('-') ? token.IndexOfAny(['=', ':']) : -1;
+            foreach (string value in (separator >= 0 ? token[(separator + 1)..] : token).Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (OutsidePath(value, windows, workingDirectory) is { } verdict)
+                {
+                    return verdict;
+                }
+            }
+        }
+
+        foreach (string file in attachedFiles)
+        {
+            if (OutsidePath(file, windows, workingDirectory) is { } verdict)
+            {
+                return verdict;
+            }
+        }
+
+        return null;
+    }
+
+    private static CommandVerdict? OutsidePath(string value, bool windows, string workingDirectory) =>
+        LooksLikeOutsideCandidate(value, windows) && !IsInside(value, workingDirectory)
+            ? CommandVerdict.Rejected($"the path '{value}' is outside the working directory, and only the full-access level reads there", outside: true)
+            : null;
+
+    private static bool LooksLikeOutsideCandidate(string value, bool windows)
+    {
+        string text = value.Replace('\\', '/');
+        if (text.Length >= 2 && char.IsAsciiLetter(text[0]) && text[1] == ':')
+        {
+            return true;
+        }
+
+        if (text.StartsWith('/'))
+        {
+            // On Windows, "/s" and "/c:text" are switches of dir and findstr.
+            bool isSwitch = windows && !text.StartsWith("//", StringComparison.Ordinal)
+                && text.Length >= 2 && (char.IsAsciiLetter(text[1]) || text[1] == '?')
+                && text.IndexOf('/', 1) < 0
+                && (text.Length <= 3 || text.IndexOf(':') is > 0 and <= 3);
+            return !isSwitch;
+        }
+
+        return text == ".." || text.StartsWith("../", StringComparison.Ordinal) || text.Contains("/../", StringComparison.Ordinal) || text.EndsWith("/..", StringComparison.Ordinal);
+    }
+
+    /// <summary>Finds the arguments of a search command that hold its search pattern, which is text and not a path.</summary>
+    /// <param name="name">The command, such as <c>grep</c> or <c>git grep</c>.</param>
+    /// <param name="arguments">The arguments after the command.</param>
+    /// <param name="attachedFiles">Receives the file names that options carry in the same argument, such as <c>-fpatterns.txt</c>.</param>
+    /// <returns>
+    /// The indexes of the pattern arguments. The set is empty when the command takes no pattern, or when an
+    /// option that the method doesn't know leaves the position of the pattern in doubt.
+    /// </returns>
+    private static HashSet<int> PatternArguments(string name, List<Token> arguments, out List<string> attachedFiles)
+    {
+        attachedFiles = [];
+        List<string> args = [.. arguments.Select(argument => argument.Text)];
+        return name switch
+        {
+            "grep" => GrepPatterns(args, GrepSyntax, stopAtDashes: false, attachedFiles),
+            "rg" => GrepPatterns(args, RipgrepSyntax, stopAtDashes: false, attachedFiles),
+            "git grep" => GrepPatterns(args, GitGrepSyntax, stopAtDashes: true, attachedFiles),
+            "findstr" => FindstrPatterns(args),
+            "select-string" or "sls" => SelectStringPatterns(args),
+            _ => [],
+        };
+    }
+
+    private sealed record OptionSyntax(string ShortFlags, string ShortValues, HashSet<string> LongFlags, HashSet<string> LongValues);
+
+    private static readonly OptionSyntax GrepSyntax = new(
+        "abcEFGhHiIlLnoPqrRsTuUvVwxyzZ0123456789",
+        "efmABCdD",
+        ["--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--ignore-case", "--no-ignore-case", "--word-regexp", "--line-regexp",
+         "--null-data", "--no-messages", "--invert-match", "--byte-offset", "--line-number", "--no-line-number", "--line-buffered", "--with-filename", "--no-filename",
+         "--only-matching", "--quiet", "--silent", "--binary", "--text", "--recursive", "--dereference-recursive", "--files-without-match",
+         "--files-with-matches", "--count", "--initial-tab", "--null", "--color", "--colour", "--no-group-separator"],
+        ["--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--directories", "--devices", "--include", "--exclude",
+         "--exclude-from", "--exclude-dir", "--label", "--binary-files", "--group-separator"]);
+
+    private static readonly OptionSyntax RipgrepSyntax = new(
+        "abcFHhiIlLnNopqsSuUvVwxz0.",
+        "eEfgjmMrtTABCd",
+        ["--hidden", "--no-ignore", "--follow", "--smart-case", "--case-sensitive", "--ignore-case", "--fixed-strings", "--word-regexp", "--line-regexp",
+         "--invert-match", "--count", "--count-matches", "--files", "--files-with-matches", "--files-without-match", "--json", "--vimgrep", "--line-number",
+         "--no-line-number", "--column", "--no-column", "--heading", "--no-heading", "--with-filename", "--no-filename", "--only-matching", "--trim",
+         "--stats", "--multiline", "--multiline-dotall", "--pcre2", "--null", "--null-data", "--text", "--binary", "--search-zip", "--no-messages",
+         "--quiet", "--unrestricted", "--no-config", "--one-file-system", "--passthru", "--byte-offset", "--crlf", "--no-ignore-vcs", "--no-ignore-parent",
+         "--no-ignore-dot", "--no-ignore-global", "--no-ignore-exclude", "--no-ignore-files", "--no-require-git", "--pretty", "--include-zero", "--sort-files"],
+        ["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--type-clear", "--max-count", "--after-context",
+         "--before-context", "--context", "--max-columns", "--threads", "--encoding", "--replace", "--max-depth", "--ignore-file", "--max-filesize",
+         "--path-separator", "--context-separator", "--field-match-separator", "--field-context-separator", "--colors", "--color", "--sort", "--sortr",
+         "--pre-glob", "--engine", "--dfa-size-limit", "--regex-size-limit", "--hyperlink-format"]);
+
+    private static readonly OptionSyntax GitGrepSyntax = new(
+        "aiIwvhHlLzcnopqWFEGPr0123456789",
+        "efABCm",
+        ["--cached", "--untracked", "--no-index", "--exclude-standard", "--no-exclude-standard", "--recurse-submodules", "--text", "--ignore-case",
+         "--word-regexp", "--invert-match", "--full-name", "--extended-regexp", "--basic-regexp", "--fixed-strings", "--perl-regexp", "--line-number",
+         "--no-line-number", "--column", "--files-with-matches", "--name-only", "--files-without-match", "--null", "--only-matching", "--count",
+         "--no-color", "--color", "--break", "--heading", "--show-function", "--function-context", "--and", "--or", "--not", "--all-match", "--quiet",
+         "--no-textconv", "--recursive", "--no-recursive"],
+        ["--regexp", "--file", "--max-depth", "--threads", "--max-count", "--context", "--after-context", "--before-context"]);
+
+    private static HashSet<int> GrepPatterns(List<string> args, OptionSyntax syntax, bool stopAtDashes, List<string> attachedFiles)
+    {
+        HashSet<int> patterns = [];
+        HashSet<int> values = [];
+        bool explicitPattern = false;
+        int end = args.Count;
+
+        // First pass: the options, which can come after the pattern, and whether one of them gives the pattern.
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (arg == "--")
+            {
+                end = i;
+                break;
+            }
+
+            if (arg.StartsWith("--", StringComparison.Ordinal))
+            {
+                int equals = arg.IndexOf('=');
+                string option = equals < 0 ? arg : arg[..equals];
+                if (option is "--regexp" or "--file")
+                {
+                    explicitPattern = true;
+                }
+
+                if (equals >= 0)
+                {
+                    if (option == "--regexp")
+                    {
+                        patterns.Add(i);
+                    }
+
+                    continue;
+                }
+
+                if (syntax.LongValues.Contains(option))
+                {
+                    if (option == "--regexp" && i + 1 < args.Count)
+                    {
+                        patterns.Add(i + 1);
+                    }
+
+                    values.Add(++i);
+                }
+                else if (!syntax.LongFlags.Contains(option))
+                {
+                    // An option that may take the next argument as its value: the pattern can't be located.
+                    return [];
+                }
+
+                continue;
+            }
+
+            if (arg.Length < 2 || arg[0] != '-')
+            {
+                continue;
+            }
+
+            for (int j = 1; j < arg.Length; j++)
+            {
+                char c = arg[j];
+                if (syntax.ShortValues.Contains(c))
+                {
+                    bool attached = j + 1 < arg.Length;
+                    if (c is 'e' or 'f')
+                    {
+                        explicitPattern = true;
+                    }
+
+                    if (attached)
+                    {
+                        if (c == 'e')
+                        {
+                            patterns.Add(i);
+                        }
+                        else if (c == 'f')
+                        {
+                            attachedFiles.Add(arg[(j + 1)..]);
+                        }
+                    }
+                    else
+                    {
+                        if (c == 'e' && i + 1 < args.Count)
+                        {
+                            patterns.Add(i + 1);
+                        }
+
+                        values.Add(++i);
+                    }
+
+                    break;
+                }
+
+                if (!syntax.ShortFlags.Contains(c))
+                {
+                    return [];
+                }
+            }
+        }
+
+        if (explicitPattern)
+        {
+            return patterns;
+        }
+
+        // Second pass: without -e or -f, the first argument that isn't an option or an option's value is the pattern.
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (i == end)
+            {
+                if (stopAtDashes)
+                {
+                    // git grep takes only paths after "--".
+                    break;
+                }
+
+                if (i + 1 < args.Count)
+                {
+                    patterns.Add(i + 1);
+                }
+
+                break;
+            }
+
+            if (values.Contains(i) || (args[i].Length > 1 && args[i][0] == '-'))
+            {
+                continue;
+            }
+
+            patterns.Add(i);
+            break;
+        }
+
+        return patterns;
+    }
+
+    private static HashSet<int> FindstrPatterns(List<string> args)
+    {
+        // findstr takes its switches in one argument each, such as /i or /c:text. /c: gives the pattern, and
+        // /g: reads the patterns from a file. Otherwise the first other argument holds the patterns.
+        HashSet<int> patterns = [];
+        bool explicitPattern = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (args[i].StartsWith("/c:", StringComparison.OrdinalIgnoreCase))
+            {
+                patterns.Add(i);
+                explicitPattern = true;
+            }
+            else if (args[i].StartsWith("/g:", StringComparison.OrdinalIgnoreCase))
+            {
+                explicitPattern = true;
+            }
+        }
+
+        if (!explicitPattern)
+        {
+            int first = args.FindIndex(arg => !arg.StartsWith('/'));
+            if (first >= 0)
+            {
+                patterns.Add(first);
+            }
+        }
+
+        return patterns;
+    }
+
+    private static readonly string[] SelectStringSwitches =
+        ["simplematch", "casesensitive", "list", "notmatch", "allmatches", "quiet", "raw", "noemphasis", "verbose", "debug"];
+
+    private static readonly string[] SelectStringParameters =
+        ["path", "literalpath", "pattern", "include", "exclude", "encoding", "context", "culture", "inputobject",
+         "erroraction", "warningaction", "informationaction", "progressaction", "errorvariable", "warningvariable",
+         "informationvariable", "outvariable", "outbuffer", "pipelinevariable"];
+
+    private static HashSet<int> SelectStringPatterns(List<string> args)
+    {
+        // PowerShell accepts any unique prefix of a parameter name. Pattern is the first positional parameter.
+        HashSet<int> patterns = [];
+        HashSet<int> values = [];
+        bool named = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (arg.Length < 2 || arg[0] != '-')
+            {
+                continue;
+            }
+
+            int colon = arg.IndexOf(':');
+            string written = (colon < 0 ? arg[1..] : arg[1..colon]).ToLowerInvariant();
+            string[] switches = [.. SelectStringSwitches.Where(s => s.StartsWith(written, StringComparison.Ordinal))];
+            string[] parameters = [.. SelectStringParameters.Where(p => p.StartsWith(written, StringComparison.Ordinal))];
+            string? exact = SelectStringSwitches.Concat(SelectStringParameters).FirstOrDefault(n => n == written);
+            if (exact is null && switches.Length + parameters.Length != 1)
+            {
+                // An unknown or ambiguous parameter: the pattern can't be located.
+                return [];
+            }
+
+            string parameter = exact ?? (switches.Length == 1 ? switches[0] : parameters[0]);
+            if (SelectStringSwitches.Contains(parameter))
+            {
+                continue;
+            }
+
+            bool isPattern = parameter == "pattern";
+            named |= isPattern;
+            if (colon >= 0)
+            {
+                if (isPattern)
+                {
+                    patterns.Add(i);
+                }
+            }
+            else if (i + 1 < args.Count)
+            {
+                if (isPattern)
+                {
+                    patterns.Add(i + 1);
+                }
+
+                values.Add(++i);
+            }
+        }
+
+        if (!named)
+        {
+            for (int i = 0; i < args.Count; i++)
+            {
+                if (!values.Contains(i) && !(args[i].Length > 1 && args[i][0] == '-'))
+                {
+                    patterns.Add(i);
+                    break;
+                }
+            }
+        }
+
+        return patterns;
+    }
+}

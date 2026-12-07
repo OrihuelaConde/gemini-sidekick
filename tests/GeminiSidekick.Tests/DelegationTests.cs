@@ -441,14 +441,114 @@ public sealed class DelegationTests
     }
 
     [Fact]
-    public async Task FailsATaskThatStopsAfterADeniedOperationWithoutAnAnswer()
+    public async Task ResumesATurnThatStopsAfterADeniedOperation()
     {
         await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
         (string denied, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "QUIET[npm test]", ["cwd"] = WorkingDirectory });
-        Assert.Contains("FAILED", denied);
-        Assert.Contains("Gemini stopped after the denied operation and wrote no answer", denied);
+        Assert.Contains("COMPLETED", denied);
+        Assert.Contains("- [execute] npm test ('npm' isn't on the list of read-only commands)", denied);
+        Assert.Contains("Echo: The server that runs this task denied the following operation because of the task's 'read-only' permission level:", denied);
+        Assert.Contains("- npm test: 'npm' isn't on the list of read-only commands.", denied);
+        Assert.Contains("The task isn't over.", denied);
+        Assert.Contains("asked it to continue (1 time)", denied);
+        Assert.Contains("Token usage: 240 input, 60 output, in 2 turns.", denied);
 
         (string allowed, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "QUIET[git status]", ["cwd"] = WorkingDirectory });
         Assert.Contains("COMPLETED", allowed);
+        Assert.DoesNotContain("asked it to continue", allowed);
+    }
+
+    [Fact]
+    public async Task FailsATaskThatKeepsStoppingOnDenials()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "STUBBORN[npm test]", ["cwd"] = WorkingDirectory });
+        Assert.Contains("FAILED", text);
+        Assert.Contains("after the server had asked it 3 times to continue", text);
+        Assert.Contains("call gemini_delegate with sessionId \"sess-1\"", text);
+        Assert.Contains("in 4 turns", text);
+        Assert.Contains("Gemini wrote no output.", text);
+
+        // The session stays usable for a follow-up.
+        (string followUp, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "finish", ["sessionId"] = "sess-1" });
+        Assert.Contains("Task task-2:", followUp);
+    }
+
+    [Theory]
+    [InlineData("git grep -n \"\\.Files\" src", true)]
+    [InlineData("grep -rn \"\\.Votes\" src", true)]
+    [InlineData("cat ../outside-of-it/secret.txt", false)]
+    public async Task NotesAReadOutsideTheWorkingDirectoryOnlyWhenThatIsTheReason(string command, bool allowed)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"CMD[{command}]", ["cwd"] = WorkingDirectory });
+        Assert.Contains(allowed ? "The command ran." : "The command was rejected.", text);
+        Assert.Equal(!allowed, text.Contains("read a file outside the working directory"));
+    }
+
+    private const string WindowsRepository = "C:\\Users\\Ana\\source\\repos\\Risk";
+
+    [Theory]
+    // Commands from a real session, which the check used to reject.
+    [InlineData("git grep -n \"\\.Votes\" 949250be74eacf17cccdbf550ca6d5d327d27c22 -- \"Risk_Back/**/*.cs\"", true)]
+    [InlineData("git grep -n \"\\.Files\" Risk_Back/Risk_Business_Logic/ThirdParty/Claims/Negotiation", true)]
+    [InlineData("git grep -n -F \"HasColumnType(\\\"datetime\\\")\" Risk_Back/Risk_Data_Access/Migrations/RiskContextModelSnapshot.cs", true)]
+    [InlineData("git grep -n \"name: \\\"Recovery\\\"\\|name: \\\"CommentRecovery\\\"\" d096f6f46 -- \"Risk_Back/Migrations/InitialSquash.cs\"", true)]
+    [InlineData("Select-String -Path \"Risk_Back\\**\\*.cs\",\"Risk_Front\\**\\*.ts\" -Pattern \"UsersToNotify|NextApprover\" | Where-Object Path -notmatch \"\\\\obj\\\\|\\\\bin\\\\\"", true)]
+    [InlineData("Select-String \"\\.Votes\" -Path src\\*.cs", true)]
+    [InlineData("findstr /s /n /c:\"\\.Votes\" *.cs", true)]
+    [InlineData("Get-ChildItem | sort -Property Name", true)]
+    [InlineData("git show HEAD^ --stat", true)]
+    [InlineData("Select-String -Path src\\*.cs -Pattern x | Where-Object { $_.Path -notmatch \"obj\" }", false)]
+    [InlineData("Select-String -Pattern x C:\\Users\\Ana\\secret.txt", false)]
+    [InlineData("Select-String -Path C:\\Users\\Ana\\secret.txt x", false)]
+    [InlineData("Get-Content (Remove-Item notes.txt)", false)]
+    [InlineData("Get-Content notes.txt,(Remove-Item b.txt)", false)]
+    [InlineData("findstr \"a\u201C ; Remove-Item x ; \u201Db\" notes.txt", false)]
+    [InlineData("sort.exe notes.txt /o out.txt", false)]
+    [InlineData("findstr x ^\" & del notes.txt & echo ^\"", false)]
+    public void ChecksCommandsInAWindowsWorkingDirectory(string commandLine, bool expected)
+    {
+        Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, WindowsRepository));
+    }
+
+    [Theory]
+    [InlineData("git grep -n \"\\.Votes\" -- src", true)]
+    [InlineData("grep -rn \"\\$scope\" src", true)]
+    [InlineData("grep \"/etc/passwd\" src", true)]
+    [InlineData("grep -o \"TODO.*\" src", true)]
+    [InlineData("rg -n -g \"*.cs\" \"\\.Files\" src", true)]
+    [InlineData("grep -e foo /etc/passwd", false)]
+    [InlineData("grep /etc/passwd -e foo", false)]
+    [InlineData("grep -f/etc/passwd src", false)]
+    [InlineData("grep --unknown-option /etc/passwd src", false)]
+    [InlineData("rg --ignore-file /etc/ignore foo .", false)]
+    [InlineData("grep \\\" ; rm x ; echo \\\"", false)]
+    [InlineData("grep $'a\\'' ; rm x ; $'b\\''", false)]
+    [InlineData("git grep -O\"sh -c x\" foo", false)]
+    [InlineData("git grep -nOvim foo", false)]
+    [InlineData("find . -fprintf out.txt %p", false)]
+    [InlineData("find . -fprint0 out.txt", false)]
+    [InlineData("sort -uo out.txt in.txt", false)]
+    [InlineData("tree -o out.txt", false)]
+    [InlineData("cat (rm x)", false)]
+    public void ChecksCommandsInAPosixWorkingDirectory(string commandLine, bool expected)
+    {
+        Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, "/work/repo"));
+    }
+
+    [Theory]
+    [InlineData("npm test", "'npm' isn't on the list of read-only commands", false)]
+    [InlineData("cat ../secret.txt", "the path '../secret.txt' is outside the working directory", true)]
+    [InlineData("cat $HOME/x", "uses a variable", true)]
+    [InlineData("ls > out.txt", "redirections", false)]
+    [InlineData("git push", "'git push' isn't a read-only git command", false)]
+    [InlineData("git grep -n -F \"say \\\"hi\" src", "where a backslash doesn't escape a double quote", false)]
+    public void ExplainsWhyACommandIsRejected(string commandLine, string reason, bool outside)
+    {
+        GeminiSidekick.Tasks.CommandVerdict verdict = GeminiSidekick.Tasks.PermissionPolicy.CheckCommand(commandLine, "/work/repo");
+        Assert.False(verdict.Allowed);
+        Assert.Contains(reason, verdict.Reason);
+        Assert.Equal(outside, verdict.OutsideWorkingDirectory);
     }
 }

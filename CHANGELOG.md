@@ -4,6 +4,20 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 
 ## [Unreleased]
 
+### Changed
+
+- When Gemini stops after a denied operation, the server tells it what was denied and why, and asks it to continue, up to three times in a row. The third time, it asks for the final answer with what Gemini has found. Before, the task failed without output.
+- Each denied operation in the result shows the reason, and a task that still fails says how to continue it with its `sessionId`.
+- The instructions for `read-only` and `accept-edits` list the forms of command that the server accepts.
+
+### Fixed
+
+- Read-only commands with a backslash or an escaped quote in a quoted search pattern, such as `git grep -n "\.Files"`, were denied.
+- The search pattern of `grep`, `rg`, `git grep`, `findstr`, and `Select-String` was checked as a path, so a pattern such as `\.Votes` was denied as a read outside the working directory, with a note that said so.
+- `grep -o`, `rg -o`, and `git grep -o` were denied.
+- `Where-Object` with a property and an operator, such as `Where-Object Path -notmatch 'obj'`, is now accepted.
+- Some command lines that write files or start programs passed the read-only check: `git grep -O` with a program or inside a group such as `-nO`, `git grep --open-files-in-pager`, `find -fprintf` and `-fprint0`, a group such as `sort -uo`, Windows `sort /o`, PowerShell parentheses outside quotes, and typographic quotes, which PowerShell reads as quotes.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
