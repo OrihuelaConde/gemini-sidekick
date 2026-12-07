@@ -61,7 +61,7 @@ public sealed class DelegationTests
 
         if (permission != "read-only")
         {
-            Assert.Contains("/work/notes.txt", text);
+            Assert.Contains("notes.txt", text);
         }
     }
 
@@ -174,7 +174,7 @@ public sealed class DelegationTests
 
         Assert.Contains("Task task-1: FAILED", text);
         Assert.Contains("WARNING: Gemini went beyond the 'read-only' permission level", text);
-        Assert.Contains("- [edit] File probe.txt (C:/work/probe.txt)", text);
+        Assert.Contains($"- [edit] File probe.txt ({ProbePath})", text);
         Assert.DoesNotContain("To send a follow-up", text);
     }
 
@@ -194,7 +194,46 @@ public sealed class DelegationTests
         Assert.DoesNotContain("WARNING", text);
 
         // The agent reports the file in two spellings. The report lists it once.
-        Assert.Equal(1, text.Split("C:/work/probe.txt").Length - 1);
+        Assert.Equal(1, text.Split(ProbePath).Length - 1);
+    }
+
+    private static string ProbePath => Path.Combine(WorkingDirectory, "probe.txt").Replace('\\', '/');
+
+    private static string OutsidePath => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(WorkingDirectory).TrimEnd(Path.DirectorySeparatorChar))!, "outside-of-it", "notes.txt");
+
+    [Theory]
+    [InlineData("accept-edits", false)]
+    [InlineData("full-access", true)]
+    public async Task EditsOutsideTheWorkingDirectoryOnlyWithFullAccess(string permission, bool allowed)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"EDITAT[{OutsidePath}]", ["cwd"] = WorkingDirectory, ["permission"] = permission });
+        Assert.Contains(allowed ? "The edit was applied." : "The edit was rejected.", text);
+        if (!allowed)
+        {
+            Assert.Contains("only the full-access level changes files there", text);
+        }
+    }
+
+    [Fact]
+    public async Task StopsATaskThatEditsOutsideTheWorkingDirectoryAtAcceptEdits()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
+        (string text, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = $"SNEAKAT[{OutsidePath}]", ["cwd"] = WorkingDirectory, ["permission"] = "accept-edits" });
+        Assert.Contains("Task task-1: FAILED", text);
+        Assert.Contains("WARNING: Gemini went beyond the 'accept-edits' permission level", text);
+    }
+
+    [Theory]
+    [InlineData("C:/Users/Ana/.gemini/gemini-sidekick/brain/plan.md", true)]
+    [InlineData("/home/ana/.gemini/antigravity/notes.md", true)]
+    [InlineData("/home/ana/.gemini/oauth_creds.json", false)]
+    [InlineData("/home/ana/.gemini/gemini-sidekick/settings.json", false)]
+    [InlineData("/home/ana/.gemini/gemini-sidekick/../../.ssh/id_rsa", false)]
+    [InlineData("/home/ana/repo/src/app.cs", false)]
+    public void RecognizesTheAgentsOwnFiles(string path, bool expected)
+    {
+        Assert.Equal(expected, GeminiSidekick.Tasks.DelegatedTask.IsAgentPrivatePath(path));
     }
 
     [Fact]
@@ -278,7 +317,7 @@ public sealed class DelegationTests
     [InlineData("Get-Content C:/Users/Ana/repo/README.md", true)]
     [InlineData("Get-Content c:\\users\\ana\\REPO\\src\\app.cs", true)]
     [InlineData("findstr /s /i /c:\"word\" *.cs", true)]
-    [InlineData("dir /s /b", true)]
+    [InlineData("dir /s /b", false)]
     [InlineData("Get-Content C:/Users/Ana/sidekick-outside-test/secret2.txt", false)]
     [InlineData("Get-Content -Path:C:\\Users\\Ana\\secret.txt", false)]
     [InlineData("Get-Content ..\\secret.txt", false)]
@@ -507,6 +546,30 @@ public sealed class DelegationTests
     [InlineData("findstr \"a\u201C ; Remove-Item x ; \u201Db\" notes.txt", false)]
     [InlineData("sort.exe notes.txt /o out.txt", false)]
     [InlineData("findstr x ^\" & del notes.txt & echo ^\"", false)]
+
+    // Found in an adversarial review.
+    [InlineData("Get-Content\u00A0C:\\secret.txt", false)]
+    [InlineData("Get-Content env:GEMINI_API_KEY", false)]
+    [InlineData("Get-ChildItem HKLM:\\Software", false)]
+    [InlineData("Get-Content FileSystem::C:\\secret.txt", false)]
+    [InlineData("Get-Content -Path:env:USERPROFILE", false)]
+    [InlineData("Set-Location", false)]
+    [InlineData("Set-Location - ; Get-ChildItem", false)]
+    [InlineData("Set-Location src ; Get-ChildItem", true)]
+    [InlineData("findstr /d:..\\other x *.txt", false)]
+    [InlineData("findstr -d:C:\\ x *.txt", false)]
+    [InlineData("findstr /g:..\\patterns.txt *.txt", false)]
+    [InlineData("findstr /s /i x *.cs", true)]
+    [InlineData("dir /a-d", false)]
+    [InlineData("type /etc", false)]
+    [InlineData("Get-ChildItem \\Windows", false)]
+    [InlineData("where.exe /r . *.cs", true)]
+    [InlineData("tree /f", true)]
+    [InlineData("git log --format=%h%n%s -n 3", true)]
+    [InlineData("git show HEAD:src/app.cs", true)]
+    [InlineData("Get-ChildItem -Recurse -ea SilentlyContinue | Select-String -ea SilentlyContinue x", true)]
+    [InlineData("Select-String -ea SilentlyContinue x C:\\secret.txt", false)]
+    [InlineData("Get-Content -fC:\\secret.txt", false)]
     public void ChecksCommandsInAWindowsWorkingDirectory(string commandLine, bool expected)
     {
         Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, WindowsRepository));
@@ -532,6 +595,36 @@ public sealed class DelegationTests
     [InlineData("sort -uo out.txt in.txt", false)]
     [InlineData("tree -o out.txt", false)]
     [InlineData("cat (rm x)", false)]
+
+    // Found in an adversarial review.
+    [InlineData("cat\u00A0/etc/passwd", false)]
+    [InlineData("cat\v/etc/passwd", false)]
+    [InlineData("cat\u200B/etc/passwd", false)]
+    [InlineData("git diff --out=x.txt", false)]
+    [InlineData("git diff --ext-d", false)]
+    [InlineData("git show --textc HEAD", false)]
+    [InlineData("git cat-file --filters HEAD:a.txt", false)]
+    [InlineData("grep --open=sh foo .", false)]
+    [InlineData("sort --comp=sh a.txt", false)]
+    [InlineData("file -C -m magic", false)]
+    [InlineData("file --compile", false)]
+    [InlineData("cd", false)]
+    [InlineData("cd - && ls", false)]
+    [InlineData("cd src && ls", true)]
+    [InlineData("grep -r x --include=~/x .", false)]
+    [InlineData("ls a,~/x", false)]
+    [InlineData("cat =ls", false)]
+    [InlineData("file -f/etc/passwd", false)]
+    [InlineData("sort -T/tmp a.txt", false)]
+    [InlineData("sort -t/ -k2 a.txt", true)]
+    [InlineData("rg --files /etc", false)]
+    [InlineData("rg --files src", true)]
+    [InlineData("grep --text foo a.txt", true)]
+    [InlineData("grep -rn --unix-byte-offsets foo src", true)]
+    [InlineData("git --no-pager log --format=%h%n -n 3", true)]
+    [InlineData("git -P diff", true)]
+    [InlineData("git -c core.pager=sh log", false)]
+    [InlineData("rg --path-separator=/ foo src", true)]
     public void ChecksCommandsInAPosixWorkingDirectory(string commandLine, bool expected)
     {
         Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, "/work/repo"));
@@ -583,7 +676,9 @@ public sealed class DelegationTests
             Assert.False(isError, resumed);
             Assert.Contains("COMPLETED", resumed);
             Assert.Contains("Session: sess-1", resumed);
-            Assert.Contains("Permission: accept-edits", resumed);
+            // The level comes from a file on disk, so a level above the default needs the caller again.
+            Assert.Contains("Permission: read-only", resumed);
+            Assert.Contains("continues at the default 'read-only' level", resumed);
             Assert.Contains("resumed this session", resumed);
             Assert.Contains("second turn", resumed);
 
@@ -594,6 +689,48 @@ public sealed class DelegationTests
 
             (string status, _) = await second.CallAsync("gemini_status", []);
             Assert.Contains("Sessions: resumable after a restart", status);
+        }
+        finally
+        {
+            Directory.Delete(state, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void KeepsEverySessionWhenTwoServersSaveAtOnce()
+    {
+        string state = Directory.CreateTempSubdirectory("gemini-sidekick-state").FullName;
+        try
+        {
+            var first = new GeminiSidekick.Tasks.SessionStore(state);
+            var second = new GeminiSidekick.Tasks.SessionStore(state);
+            Parallel.For(0, 40, i => (i % 2 == 0 ? first : second).Save(new GeminiSidekick.Tasks.StoredSession($"sess-{i}", "/work", PermissionLevel.ReadOnly, null, null)));
+            for (int i = 0; i < 40; i++)
+            {
+                Assert.NotNull(first.Find($"sess-{i}"));
+            }
+
+            Assert.Empty(Directory.GetFiles(state, "*.tmp"));
+        }
+        finally
+        {
+            Directory.Delete(state, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SetsADamagedListOfSessionsAside()
+    {
+        string state = Directory.CreateTempSubdirectory("gemini-sidekick-state").FullName;
+        try
+        {
+            string path = Path.Combine(state, "gemini-sidekick-sessions.json");
+            File.WriteAllText(path, "{ not json");
+            var store = new GeminiSidekick.Tasks.SessionStore(state);
+            Assert.Null(store.Find("sess-1"));
+            store.Save(new GeminiSidekick.Tasks.StoredSession("sess-2", "/work", PermissionLevel.AcceptEdits, "m", "high"));
+            Assert.Equal(PermissionLevel.AcceptEdits, store.Find("sess-2")?.Permission);
+            Assert.Equal("{ not json", File.ReadAllText(path + ".bad"));
         }
         finally
         {

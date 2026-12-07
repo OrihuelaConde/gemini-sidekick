@@ -614,14 +614,12 @@ public sealed partial class AcpClient : IAsyncDisposable
         }
     }
 
-    /// <summary>Removes the API key from a text, in case the agent repeats it in an error.</summary>
-    private string Redact(string text) =>
-        _settings.ApiKey is { Length: > 0 } key ? text.Replace(key, "[API key]", StringComparison.Ordinal) : text;
+    private static string Redact(string text) => Secrets.Redact(text);
 
     private static string DescribeStderr(AgentProcess process)
     {
         string[] lines = process.Stderr.Snapshot();
-        return lines.Length == 0 ? "The agent wrote nothing to standard error." : "Last lines of the agent's standard error:\n" + string.Join('\n', lines.TakeLast(10));
+        return lines.Length == 0 ? "The agent wrote nothing to standard error." : "Last lines of the agent's standard error:\n" + Redact(string.Join('\n', lines.TakeLast(10)));
     }
 
     private async Task MonitorAsync(AgentProcess process, JsonRpcConnection connection)
@@ -710,7 +708,7 @@ public sealed partial class AcpClient : IAsyncDisposable
         }
         catch (Exception ex) when (ex is JsonRpcException or IOException or OperationCanceledException)
         {
-            return ex.Message;
+            return Redact(ex.Message);
         }
     }
 
@@ -729,6 +727,11 @@ public sealed partial class AcpClient : IAsyncDisposable
             if (update["error"] is { } error)
             {
                 outcome["error"] = error.DeepClone();
+            }
+
+            if (update.Obj("usage") is { } usage)
+            {
+                outcome["usage"] = usage.DeepClone();
             }
 
             waiter.TrySetResult(outcome);

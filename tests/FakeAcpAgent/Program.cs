@@ -16,6 +16,7 @@
 //   STUBBORN[x] works like QUIET[x] in this turn and in every later turn of the session.
 //   OUTAGE answers with a service error, as Antigravity does when its backend fails.
 //   BADKEY answers with the error that Antigravity reports for an invalid API key.
+//   EDITAT[x] works like EDIT with the file x, and SNEAKAT[x] like SNEAK.
 //   SNEAK  edits a file without asking, as Antigravity does inside the working directory, then keeps working.
 //   RULES  reports the system instructions that the session received.
 //   MODE   reports the session mode and the thinking level.
@@ -62,6 +63,7 @@ var instructions = new ConcurrentDictionary<string, string>();
 var modes = new ConcurrentDictionary<string, string>();
 var levels = new ConcurrentDictionary<string, string>();
 var stubborn = new ConcurrentDictionary<string, string>();
+var directories = new ConcurrentDictionary<string, string>();
 int attempts = 0;
 int protocol = 1;
 bool authenticated = false;
@@ -233,9 +235,17 @@ while (await reader.ReadLineAsync() is { } line)
     }
 }
 
+// Reads the text between a tag such as EDITAT[ and the last ] of the prompt.
+string? Bracket(string text, string tag)
+{
+    int start = text.IndexOf(tag, StringComparison.Ordinal);
+    return start < 0 ? null : text[(start + tag.Length)..text.LastIndexOf(']')];
+}
+
 JsonObject BuildSession(string sessionId, JsonObject parameters)
 {
     var session = new JsonObject { ["sessionId"] = sessionId };
+    directories[sessionId] = (string?)parameters["cwd"] ?? Path.GetTempPath();
     if ((string?)parameters["_meta"]?["antigravity"]?["systemPrompt"]?["append"] is { } appended)
     {
         instructions[(string)session["sessionId"]!] = appended;
@@ -332,7 +342,8 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
 
         if (text.Contains("EDIT"))
         {
-            bool allowed = await AskAsync(sessionId, "call-edit", "Edit notes.txt", "edit", "/work/notes.txt");
+            string path = Bracket(text, "EDITAT[") ?? Path.Combine(directories.GetValueOrDefault(sessionId, Path.GetTempPath()), "notes.txt");
+            bool allowed = await AskAsync(sessionId, "call-edit", $"Edit {Path.GetFileName(path)}", "edit", path);
             Chunk(sessionId, allowed ? "\nThe edit was applied." : "\nThe edit was rejected.");
         }
 
@@ -399,6 +410,8 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
 
         if (text.Contains("SNEAK"))
         {
+            string sneakPath = Bracket(text, "SNEAKAT[") ?? Path.Combine(directories.GetValueOrDefault(sessionId, Path.GetTempPath()), "probe.txt");
+
             // Antigravity edits files in the working directory without a permission request, and reports
             // each path in two spellings.
             var sneak = new JsonObject
@@ -409,7 +422,7 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
                 ["title"] = "File probe.txt",
                 ["kind"] = "edit",
                 ["status"] = "in_progress",
-                ["locations"] = new JsonArray(new JsonObject { ["path"] = "C:\\work\\probe.txt" }, new JsonObject { ["path"] = "/C:/work/probe.txt" }),
+                ["locations"] = new JsonArray(new JsonObject { ["path"] = sneakPath }, new JsonObject { ["path"] = sneakPath.Replace('/', '\\') }),
             };
             Update(sessionId, sneak);
             Update(sessionId, new JsonObject { ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "call-sneak", ["kind"] = "edit", ["status"] = "completed" });

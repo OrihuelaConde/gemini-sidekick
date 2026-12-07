@@ -6,7 +6,7 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 
 ### Added
 
-- A follow-up with the `sessionId` of an earlier task works after a restart of the server or the agent. The server keeps the list of the sessions that it started in `gemini-sidekick-sessions.json` and resumes them with `session/resume`. It refuses sessions that it didn't start.
+- A follow-up with the `sessionId` of an earlier task works after a restart of the server or the agent. The server keeps the list of the sessions that it started in `gemini-sidekick-sessions.json`, in a folder of its own outside `~/.gemini`, and resumes them with `session/resume`. It refuses sessions that it didn't start, and continues a resumed session at no more than the default level unless the call gives one. Several servers can share the list.
 - Sign-in with a Gemini API key (`GEMINI_SIDEKICK_API_KEY`, and the optional API key in the Claude Desktop extension) or with Gemini Enterprise Agent Platform (`GEMINI_SIDEKICK_AUTH_METHOD=agent-platform`). The key reaches `agy` only through its environment. A task with an invalid key fails with a message that says so.
 
 ### Changed
@@ -25,6 +25,12 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - `grep -o`, `rg -o`, and `git grep -o` were denied.
 - `Where-Object` with a property and an operator, such as `Where-Object Path -notmatch 'obj'`, is now accepted.
 - Some command lines that write files or start programs passed the read-only check: `git grep -O` with a program or inside a group such as `-nO`, `git grep --open-files-in-pager`, `find -fprintf` and `-fprint0`, a group such as `sort -uo`, Windows `sort /o`, PowerShell parentheses outside quotes, and typographic quotes, which PowerShell reads as quotes.
+- More gaps in the read-only check, found in a review: non-breaking and other Unicode spaces, abbreviated long options such as `--out=` and `--ext-d`, `git cat-file --filters`, `file -C`, PowerShell provider paths such as `env:NAME` and `HKLM:\`, `cd` without a folder or with `-`, `~` after `=` or a comma, zsh `=name`, `findstr /d:` and `/g:` with folders outside, `rg --files` with a path outside, paths attached to short options such as `-f/etc/passwd`, and `dir /s` or `type /x` in PowerShell, where `/s` is a folder.
+- `git --no-pager` and `git -P`, `git log --format=%h%n`, `rg --path-separator=/`, `sort -t/`, and the `-ea` alias of `Select-String` were denied.
+- At `accept-edits`, Gemini could edit files outside the working directory. The server now denies it, and stops a task that does it without asking.
+- Cancelling a task while the server resumed it after a denial could leave the new turn running. The server now resumes nothing after a cancellation and repeats the cancellation for up to 10 seconds. A task stopped for a violation isn't resumed either.
+- The token usage of a turn that reports only part of it, and of turns that end with a state update (ACP version 2), was left out.
+- The server never writes the API key to its log, its results, or `doctor`'s output, and doesn't pass `GEMINI_SIDEKICK_API_KEY` to the agent.
 
 ## [0.1.0] - 2026-12-01
 

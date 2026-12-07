@@ -89,6 +89,10 @@ public sealed class Settings
         string? arguments = Read("GEMINI_SIDEKICK_AGY_ARGS");
         string? dataDirectory = Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_AGY_DATA_DIR")?.Trim();
         string? apiKey = Read("GEMINI_SIDEKICK_API_KEY");
+        Secrets.Register(apiKey);
+
+        // The agent also reads a key that the user set for other tools, so keep that one out of logs and results too.
+        Secrets.Register(Environment.GetEnvironmentVariable("GEMINI_API_KEY"));
 
         // Custom arguments mean a custom agent setup, so the managed directory is opt-in there.
         string? managedDirectory = dataDirectory switch
@@ -108,13 +112,35 @@ public sealed class Settings
             AuthMethod = Read("GEMINI_SIDEKICK_AUTH_METHOD") ?? (apiKey is null ? defaults.AuthMethod : "gemini-api-key"),
             StateDirectory = Read("GEMINI_SIDEKICK_STATE_DIR") is { } state
                 ? (state is "none" or "off" ? null : state)
-                : managedDirectory is null ? null : AgentProcess.DataDirectoryPath(managedDirectory),
+                : DefaultStateDirectory(),
             DefaultPermission = TryParsePermission(Read("GEMINI_SIDEKICK_DEFAULT_PERMISSION"), out PermissionLevel level) ? level : defaults.DefaultPermission,
             DefaultModel = Read("GEMINI_SIDEKICK_DEFAULT_MODEL"),
             StartTimeout = ReadSeconds("GEMINI_SIDEKICK_START_TIMEOUT") ?? defaults.StartTimeout,
             LoginWait = ReadSeconds("GEMINI_SIDEKICK_LOGIN_WAIT") ?? defaults.LoginWait,
             DefaultWait = ReadSeconds("GEMINI_SIDEKICK_DEFAULT_WAIT") ?? defaults.DefaultWait,
         };
+    }
+
+    /// <summary>Finds the default folder for the server's own state, outside the folders that the agent uses.</summary>
+    /// <returns>
+    /// <c>%LOCALAPPDATA%\gemini-sidekick</c> on Windows, <c>~/Library/Application Support/gemini-sidekick</c> on macOS,
+    /// and <c>~/.local/share/gemini-sidekick</c> on Linux.
+    /// </returns>
+    private static string? DefaultStateDirectory()
+    {
+        string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrEmpty(root))
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrEmpty(home))
+            {
+                return null;
+            }
+
+            root = Path.Combine(home, ".local", "share");
+        }
+
+        return Path.Combine(root, "gemini-sidekick");
     }
 
     /// <summary>Parses the wire name of a permission level.</summary>

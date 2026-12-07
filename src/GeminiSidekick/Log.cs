@@ -59,7 +59,7 @@ public static class Log
             return;
         }
 
-        string line = $"[gemini-sidekick {DateTime.Now:HH:mm:ss.fff} {label}] {message}";
+        string line = $"[gemini-sidekick {DateTime.Now:HH:mm:ss.fff} {label}] {Secrets.Redact(message)}";
         lock (Gate)
         {
             try

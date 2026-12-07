@@ -62,6 +62,8 @@ public sealed partial class DelegatedTask
     private long _lastTextAt;
     private long _turnStartedAt;
     private int _turn;
+    private int _resumes;
+    private bool _cancelRequested;
 
     public required string Id { get; init; }
 
@@ -242,20 +244,53 @@ public sealed partial class DelegatedTask
     }
 
     /// <summary>Gets the number of turns that the server resumed after the agent stopped on a denied operation.</summary>
-    public int Resumes { get; private set; }
+    public int Resumes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _resumes;
+            }
+        }
+    }
 
-    /// <summary>Gets a value indicating whether the caller asked to cancel the task.</summary>
-    public bool CancelRequested { get; private set; }
+    /// <summary>Gets a value indicating whether the caller or the server asked to stop the task.</summary>
+    public bool CancelRequested
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _cancelRequested;
+            }
+        }
+    }
 
-    /// <summary>Records that the caller asked to cancel the task, so that the server resumes no more turns.</summary>
-    public void RequestCancel() => CancelRequested = true;
-
-    /// <summary>Records that the server resumed the turn after a denial.</summary>
-    public void CountResume()
+    /// <summary>Records that the caller or the server asked to stop the task, so that the server resumes no more turns.</summary>
+    public void RequestCancel()
     {
         lock (_gate)
         {
-            Resumes++;
+            _cancelRequested = true;
+        }
+    }
+
+    /// <summary>Counts a resumed turn, unless the task was stopped or reached the limit.</summary>
+    /// <param name="limit">The most turns that the server resumes.</param>
+    /// <returns><see langword="true"/> if the server can resume the turn.</returns>
+    /// <remarks>The check and the count happen together, so that a cancellation can't slip in between them.</remarks>
+    public bool TryBeginResume(int limit)
+    {
+        lock (_gate)
+        {
+            if (_cancelRequested || State != TaskState.Running || _resumes >= limit || _toolCalls.Values.Any(call => call.Violation))
+            {
+                return false;
+            }
+
+            _resumes++;
+            return true;
         }
     }
 
@@ -315,13 +350,19 @@ public sealed partial class DelegatedTask
     /// <param name="state">The final state.</param>
     /// <param name="stopReason">The ACP stop reason, if the agent reported one.</param>
     /// <param name="error">The error that ended the task, if any.</param>
-    public void Finish(TaskState state, string? stopReason, string? error)
+    /// <param name="note">A note to add with the final state, so that a caller who waits for the task sees it.</param>
+    public void Finish(TaskState state, string? stopReason, string? error, string? note = null)
     {
         lock (_gate)
         {
             if (State != TaskState.Running)
             {
                 return;
+            }
+
+            if (note is not null)
+            {
+                _notes.Add(note);
             }
 
             if (state != TaskState.Failed && _toolCalls.Values.Any(call => call.Violation))
@@ -536,10 +577,11 @@ public sealed partial class DelegatedTask
 
         // The agent runs some tools without a permission request, for example edits inside the working
         // directory. A change that the level doesn't allow and that the server never approved is a violation.
+        // At accept-edits, a change outside the working directory is a violation too.
         if (record.Status == "completed"
             && !record.Approved
             && PermissionPolicy.IsMutation(record.Kind)
-            && !PermissionPolicy.Allows(Permission, record.Kind)
+            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => !PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path))))
             && !(record.Paths.Count > 0 && record.Paths.All(IsAgentPrivatePath)))
         {
             record.Violation = true;
@@ -563,7 +605,26 @@ public sealed partial class DelegatedTask
     }
 
     /// <summary>Determines whether a path is in the agent's own data directory, where it keeps plans and notes.</summary>
-    public static bool IsAgentPrivatePath(string path) => path.Replace('\\', '/').Contains("/.gemini/", StringComparison.OrdinalIgnoreCase);
+    /// <remarks>
+    /// Only folders inside <c>~/.gemini</c> count, not the files at its top, where other Google tools keep their
+    /// sign-in. A path that climbs with <c>..</c> doesn't count, and neither does a <c>settings.json</c> file,
+    /// because the agent's settings hold the permission mode that the server relies on.
+    /// </remarks>
+    public static bool IsAgentPrivatePath(string path)
+    {
+        string normalized = path.Replace('\\', '/');
+        int start = normalized.IndexOf("/.gemini/", StringComparison.OrdinalIgnoreCase);
+        if (start < 0)
+        {
+            return false;
+        }
+
+        string[] segments = normalized.Split('/');
+        string rest = normalized[(start + "/.gemini/".Length)..];
+        return !segments.Any(segment => segment is ".." or ".")
+            && rest.Contains('/')
+            && !normalized.EndsWith("/settings.json", StringComparison.OrdinalIgnoreCase);
+    }
 
     private void RenderToolCalls(StringBuilder text)
     {

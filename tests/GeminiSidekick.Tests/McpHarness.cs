@@ -36,6 +36,9 @@ public sealed class McpHarness : IAsyncDisposable
         info.Environment["GEMINI_SIDEKICK_AGY_PATH"] = "dotnet";
         info.Environment["GEMINI_SIDEKICK_AGY_ARGS"] = $"\"{Path.Combine(directory, "FakeAcpAgent.dll")}\" {agentArguments}";
         info.Environment["GEMINI_SIDEKICK_LOG_LEVEL"] = "warn";
+
+        // Keep the list of sessions in memory, unless a test gives a folder for it.
+        info.Environment["GEMINI_SIDEKICK_STATE_DIR"] = "none";
         foreach ((string key, string value) in environment ?? [])
         {
             info.Environment[key] = value;

@@ -16,7 +16,11 @@ public sealed record StoredSession(string Id, string WorkingDirectory, Permissio
 /// The list holds only sessions that this server created. The agent can list every conversation of the user,
 /// including ones from other tools, and a follow-up must never reach those.
 /// </para>
-/// <para>All members are safe to call from multiple threads, and a damaged file reads as an empty list.</para>
+/// <para>
+/// All members are safe to call from multiple threads, and from several servers at once: a change holds a
+/// lock file while it reads and writes the list. A damaged file is set aside and reads as an empty list. A
+/// file that can't be read stops the change, so that it isn't overwritten.
+/// </para>
 /// </remarks>
 public sealed class SessionStore
 {
@@ -37,7 +41,7 @@ public sealed class SessionStore
     {
         lock (_gate)
         {
-            return Read().FirstOrDefault(session => session.Id == id);
+            return Read()?.FirstOrDefault(session => session.Id == id);
         }
     }
 
@@ -47,7 +51,18 @@ public sealed class SessionStore
     {
         lock (_gate)
         {
-            List<StoredSession> sessions = Read();
+            using FileStream? fileLock = AcquireFileLock();
+            if (_path is not null && fileLock is null)
+            {
+                Log.Warn($"Could not save session {session.Id}: another Gemini Sidekick server is holding the list of sessions in {_path}.");
+                return;
+            }
+
+            if (Read() is not { } sessions)
+            {
+                return;
+            }
+
             sessions.RemoveAll(existing => existing.Id == session.Id);
             sessions.Insert(0, session);
             if (sessions.Count > Limit)
@@ -59,18 +74,64 @@ public sealed class SessionStore
         }
     }
 
-    private List<StoredSession> Read()
+    /// <summary>Takes the lock file that keeps other servers from changing the list at the same time.</summary>
+    /// <returns>The open lock file, or <see langword="null"/> if the list is in memory or the lock stays taken for 5 seconds.</returns>
+    private FileStream? AcquireFileLock()
+    {
+        if (_path is null)
+        {
+            return null;
+        }
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (true)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+                return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (IOException) when (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(50);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>Reads the list.</summary>
+    /// <returns>The sessions, most recent first, or <see langword="null"/> if the file exists and can't be read.</returns>
+    private List<StoredSession>? Read()
     {
         if (_path is null)
         {
             return [.. _memory];
         }
 
+        string content;
         try
         {
-            if (!File.Exists(_path) || JsonNode.Parse(File.ReadAllText(_path)) is not JsonObject root)
+            if (!File.Exists(_path))
             {
                 return [];
+            }
+
+            content = File.ReadAllText(_path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"Could not read the list of sessions in {_path}: {ex.Message}");
+            return null;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(content) is not JsonObject root)
+            {
+                throw new System.Text.Json.JsonException("The file doesn't hold a JSON object.");
             }
 
             List<StoredSession> sessions = [];
@@ -85,9 +146,19 @@ public sealed class SessionStore
 
             return sessions;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        catch (System.Text.Json.JsonException ex)
         {
-            Log.Warn($"Could not read the list of sessions in {_path}: {ex.Message}");
+            // Keep the damaged file for a look, and start a new list.
+            Log.Warn($"The list of sessions in {_path} is damaged, so it was renamed to {Path.GetFileName(_path)}.bad: {ex.Message}");
+            try
+            {
+                File.Move(_path, _path + ".bad", overwrite: true);
+            }
+            catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+
             return [];
         }
     }
@@ -128,9 +199,16 @@ public sealed class SessionStore
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
 
             // Write a whole new file and swap it in, so that a crash never leaves half a list.
-            string temporary = _path + ".tmp";
-            File.WriteAllText(temporary, new JsonObject { ["sessions"] = list }.ToJsonString() + Environment.NewLine);
-            File.Move(temporary, _path, overwrite: true);
+            string temporary = $"{_path}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(temporary, new JsonObject { ["sessions"] = list }.ToJsonString() + Environment.NewLine);
+                File.Move(temporary, _path, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace GeminiSidekick.Tasks;
@@ -25,6 +26,14 @@ public static partial class PermissionPolicy
     [System.Text.RegularExpressions.GeneratedRegex("%[A-Za-z_][A-Za-z0-9_()]*%")]
     private static partial System.Text.RegularExpressions.Regex EnvironmentReference();
 
+    // A PowerShell provider path, such as env:NAME, HKLM:\Software, or FileSystem::C:\. A drive letter has one letter.
+    [System.Text.RegularExpressions.GeneratedRegex("::|^[A-Za-z][A-Za-z0-9_]+:")]
+    private static partial System.Text.RegularExpressions.Regex ProviderPath();
+
+    // A switch of a Windows console tool, such as /s, /c:text, or /+3.
+    [System.Text.RegularExpressions.GeneratedRegex(@"^/[A-Za-z?+][A-Za-z0-9\-]*(?::[^/\\]*)?$")]
+    private static partial System.Text.RegularExpressions.Regex ConsoleSwitch();
+
     private static readonly HashSet<string> ReadOnlyCommands = new(StringComparer.OrdinalIgnoreCase)
     {
         "ls", "dir", "tree", "pwd", "cd", "cat", "type", "head", "tail", "wc", "stat", "file", "which", "where", "echo",
@@ -46,7 +55,14 @@ public static partial class PermissionPolicy
 
     // Options that make an otherwise read-only command write a file or start another program.
     private static readonly string[] UnsafeOptions =
-        ["--output", "--pre", "--ext-diff", "--textconv", "--open-files-in-pager", "--compress-program", "--hostname-bin", "-outfile", "-out"];
+        ["--output", "--pre", "--ext-diff", "--textconv", "--filters", "--open-files-in-pager", "--compress-program", "--hostname-bin", "--compile", "-outfile", "-out"];
+
+    // GNU tools and git accept any unambiguous prefix of a long option, such as --out for --output. These
+    // options are real options of their own, and only look like prefixes of an unsafe one.
+    private static readonly HashSet<string> SafeLongOptions = new(StringComparer.OrdinalIgnoreCase) { "--text" };
+
+    // Global git options that change nothing but the output.
+    private static readonly HashSet<string> SafeGitOptions = new(StringComparer.Ordinal) { "--no-pager", "-P", "--no-optional-locks" };
 
     private static readonly string[] UnsafeFindPrefixes = ["-exec", "-ok", "-delete", "-fprint", "-fls"];
 
@@ -105,6 +121,15 @@ public static partial class PermissionPolicy
         if (commandLine.IndexOfAny(['\n', '\r']) >= 0)
         {
             return CommandVerdict.Rejected("line breaks aren't accepted. Join commands with && or ; instead");
+        }
+
+        foreach (char c in commandLine)
+        {
+            if (c is not (' ' or '\t') && (char.IsControl(c) || char.IsWhiteSpace(c)
+                || CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.SpaceSeparator or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator))
+            {
+                return CommandVerdict.Rejected($"the character U+{(int)c:X4} isn't accepted, because shells don't agree on whether it separates arguments. Use plain spaces");
+            }
         }
 
         if (commandLine.Contains('`'))
@@ -292,9 +317,16 @@ public static partial class PermissionPolicy
         string name = (written.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? written[..^4] : written).ToLowerInvariant();
         List<Token> arguments = tokens[1..];
 
+        bool exe = written.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
         if (name == "git")
         {
-            // The subcommand must come first, which also rejects global options such as -c and -C.
+            // The subcommand must come first, which also rejects global options such as -c and -C. Only
+            // options that change nothing but the output can come before it.
+            while (arguments.Count > 0 && SafeGitOptions.Contains(arguments[0].Text))
+            {
+                arguments = arguments[1..];
+            }
+
             if (arguments.Count == 0 || !ReadOnlyGitCommands.Contains(arguments[0].Text))
             {
                 return CommandVerdict.Rejected(arguments.Count > 0 && arguments[0].Text.StartsWith('-')
@@ -315,7 +347,7 @@ public static partial class PermissionPolicy
             return CommandVerdict.Rejected($"the option '{option}' can write a file or start another program");
         }
 
-        return workingDirectory is null ? null : OutsideArgument(name, arguments, workingDirectory);
+        return workingDirectory is null ? null : OutsideArgument(name, exe, arguments, workingDirectory);
     }
 
     private static string? UnsafeArgument(string name, List<Token> arguments)
@@ -328,6 +360,17 @@ public static partial class PermissionPolicy
                 return text;
             }
 
+            if (text.StartsWith("--", StringComparison.Ordinal))
+            {
+                int equals = text.IndexOf('=');
+                string option = equals < 0 ? text : text[..equals];
+                if (option.Length >= 3 && !SafeLongOptions.Contains(option)
+                    && UnsafeOptions.Any(unsafeOption => unsafeOption.StartsWith("--", StringComparison.Ordinal) && unsafeOption.StartsWith(option, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return text;
+                }
+            }
+
             bool unsafeOption = name switch
             {
                 "find" => UnsafeFindPrefixes.Any(prefix => text.StartsWith(prefix, StringComparison.Ordinal)),
@@ -337,6 +380,9 @@ public static partial class PermissionPolicy
                 "sort" => ShortGroupHas(text, 'o', flags: "bdfghimMnrRscCuVz", values: "ktTS")
                     || text.StartsWith("/o", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/t", StringComparison.OrdinalIgnoreCase),
                 "tree" => ShortGroupHas(text, 'o', flags: "adlfxRiIshugDFqNQpvtcUrCASnXJ", values: "LPIHT"),
+
+                // file -C compiles a magic file and writes the result.
+                "file" => ShortGroupHas(text, 'C', flags: "bcdEhiklLNnprsvz0S", values: "efFmP"),
 
                 // git grep -O opens the matching files with a program, and takes the program in the same argument.
                 "git grep" => ShortGroupHas(text, 'O', flags: "aiIwvhHlLzcnopqWFEGPr0123456789", values: "efABCm"),
@@ -376,13 +422,23 @@ public static partial class PermissionPolicy
         return false;
     }
 
-    private static CommandVerdict? OutsideArgument(string name, List<Token> arguments, string workingDirectory)
+    private static CommandVerdict? OutsideArgument(string name, bool exe, List<Token> arguments, string workingDirectory)
     {
-        // Only the Windows console tools take "/s" switches, which look like paths elsewhere.
+        // Only the Windows console tools take "/s" switches. In PowerShell, dir, type, sort, and where are
+        // aliases of cmdlets, which read "/s" as a folder at the root of the drive.
         bool windowsDirectory = IsWindowsPath(workingDirectory);
-        bool windows = windowsDirectory || name is "findstr" or "dir" or "tree" or "where" or "sort" or "type";
+        // findstr exists only on Windows, so its switches are switches everywhere.
+        bool switches = name == "findstr" || (windowsDirectory && (name == "tree" || (exe && name is "sort" or "where")));
+        bool git = name.StartsWith("git ", StringComparison.Ordinal);
         HashSet<int> patterns = PatternArguments(name, arguments, out List<string> attachedFiles);
         bool noPaths = NoPathCommands.Contains(name);
+
+        // Without a directory, cd goes to the home directory, and with - or + to a previous one.
+        if (name is "cd" or "set-location"
+            && (arguments.Count(argument => !argument.Text.StartsWith('-') || argument.Text == "-") != 1 || arguments.Any(argument => argument.Text is "-" or "+")))
+        {
+            return CommandVerdict.Rejected($"'{name}' needs exactly one folder inside the working directory. Without one, or with - or +, it goes to the home directory or to a previous folder", outside: true);
+        }
 
         for (int i = 0; i < arguments.Count; i++)
         {
@@ -397,17 +453,52 @@ public static partial class PermissionPolicy
                 continue;
             }
 
-            // Home and environment references resolve to places that the text doesn't show.
-            if (token.StartsWith('~') || (windowsDirectory && EnvironmentReference().IsMatch(token)))
+            // In zsh, =name expands to the path of a program.
+            if (!windowsDirectory && token.StartsWith('='))
             {
-                return CommandVerdict.Rejected($"the argument '{token}' refers to the home directory or an environment variable, which can point outside the working directory. Write the path relative to the working directory instead", outside: true);
+                return CommandVerdict.Rejected($"the argument '{token}' starts with =, which zsh expands to the path of a program. Quote it, or write a path relative to the working directory", outside: true);
             }
 
-            // Options can carry a path as "--name=path" or "-Name:path", and PowerShell takes lists as "a,b".
-            int separator = token.StartsWith('-') ? token.IndexOfAny(['=', ':']) : -1;
-            foreach (string value in (separator >= 0 ? token[(separator + 1)..] : token).Split(',', StringSplitOptions.RemoveEmptyEntries))
+            // findstr /d:, /g:, and /f: take a folder list or a file, in the same argument.
+            if (name == "findstr" && token.Length >= 3 && token[0] is '/' or '-' && char.ToLowerInvariant(token[1]) is 'd' or 'g' or 'f' && token[2] == ':')
             {
-                if (OutsidePath(value, windows, workingDirectory) is { } verdict)
+                foreach (string value in token[3..].Split([';', ','], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (OutsidePath(value, switches: false, workingDirectory) is { } listed)
+                    {
+                        return listed;
+                    }
+                }
+
+                continue;
+            }
+
+            // Options can carry a path as "--name=path", "-Name:path", or "-fpath", and PowerShell takes lists as "a,b".
+            bool option = token.StartsWith('-');
+            int separator = option ? token.IndexOfAny(['=', ':']) : -1;
+            string main = separator >= 0 ? token[(separator + 1)..] : token;
+            List<string> values = separator >= 0 && main is "/" or "\\" ? [] : [.. main.Split(',', StringSplitOptions.RemoveEmptyEntries)];
+            if (option && !token.StartsWith("--", StringComparison.Ordinal) && AttachedValue(token, separator) is { } attached)
+            {
+                values.Add(attached);
+            }
+
+            foreach (string value in values)
+            {
+                // Home and environment references resolve to places that the text doesn't show. Git formats,
+                // such as --format=%h%n, aren't environment references.
+                if (value.StartsWith('~') || (windowsDirectory && !token.StartsWith("--", StringComparison.Ordinal) && EnvironmentReference().IsMatch(value)))
+                {
+                    return CommandVerdict.Rejected($"the argument '{token}' refers to the home directory or an environment variable, which can point outside the working directory. Write the path relative to the working directory instead", outside: true);
+                }
+
+                // PowerShell reads env:NAME, HKLM:\..., and FileSystem::... through its providers. Git reads HEAD:path as a revision.
+                if (windowsDirectory && !git && ProviderPath().IsMatch(value))
+                {
+                    return CommandVerdict.Rejected($"the argument '{token}' is a PowerShell provider path, which reads outside the working directory. Write a path relative to the working directory instead", outside: true);
+                }
+
+                if (OutsidePath(value, switches && !option, workingDirectory) is { } verdict)
                 {
                     return verdict;
                 }
@@ -416,7 +507,7 @@ public static partial class PermissionPolicy
 
         foreach (string file in attachedFiles)
         {
-            if (OutsidePath(file, windows, workingDirectory) is { } verdict)
+            if (OutsidePath(file, switches: false, workingDirectory) is { } verdict)
             {
                 return verdict;
             }
@@ -425,13 +516,41 @@ public static partial class PermissionPolicy
         return null;
     }
 
-    private static CommandVerdict? OutsidePath(string value, bool windows, string workingDirectory) =>
-        LooksLikeOutsideCandidate(value, windows) && !IsInside(value, workingDirectory)
+    /// <summary>Finds a path attached to a short option, such as <c>/etc/passwd</c> in <c>-f/etc/passwd</c>.</summary>
+    private static string? AttachedValue(string token, int separator)
+    {
+        int end = separator >= 0 ? separator : token.Length;
+        for (int k = 2; k < end; k++)
+        {
+            if (token[k] is '/' or '\\' or '~' || (token[k] == '.' && k + 1 < token.Length && token[k + 1] == '.'))
+            {
+                return token[k..];
+            }
+        }
+
+        // A drive letter right before the separator, as in -fC:\file.
+        if (separator >= 3 && token[separator] == ':' && char.IsAsciiLetter(token[separator - 1])
+            && (separator + 1 == token.Length || token[separator + 1] is '/' or '\\'))
+        {
+            return token[(separator - 1)..];
+        }
+
+        return null;
+    }
+
+    private static CommandVerdict? OutsidePath(string value, bool switches, string workingDirectory) =>
+        value is not ("/" or "\\") && LooksLikeOutsideCandidate(value, switches) && !IsInside(value, workingDirectory)
             ? CommandVerdict.Rejected($"the path '{value}' is outside the working directory, and only the full-access level reads there", outside: true)
             : null;
 
-    private static bool LooksLikeOutsideCandidate(string value, bool windows)
+    private static bool LooksLikeOutsideCandidate(string value, bool switches)
     {
+        // On Windows, "/s" and "/c:text" are switches of findstr, tree, sort.exe, and where.exe.
+        if (switches && ConsoleSwitch().IsMatch(value))
+        {
+            return false;
+        }
+
         string text = value.Replace('\\', '/');
         if (text.Length >= 2 && char.IsAsciiLetter(text[0]) && text[1] == ':')
         {
@@ -440,12 +559,7 @@ public static partial class PermissionPolicy
 
         if (text.StartsWith('/'))
         {
-            // On Windows, "/s" and "/c:text" are switches of dir and findstr.
-            bool isSwitch = windows && !text.StartsWith("//", StringComparison.Ordinal)
-                && text.Length >= 2 && (char.IsAsciiLetter(text[1]) || text[1] == '?')
-                && text.IndexOf('/', 1) < 0
-                && (text.Length <= 3 || text.IndexOf(':') is > 0 and <= 3);
-            return !isSwitch;
+            return true;
         }
 
         return text == ".." || text.StartsWith("../", StringComparison.Ordinal) || text.Contains("/../", StringComparison.Ordinal) || text.EndsWith("/..", StringComparison.Ordinal);
@@ -482,7 +596,7 @@ public static partial class PermissionPolicy
         ["--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--ignore-case", "--no-ignore-case", "--word-regexp", "--line-regexp",
          "--null-data", "--no-messages", "--invert-match", "--byte-offset", "--line-number", "--no-line-number", "--line-buffered", "--with-filename", "--no-filename",
          "--only-matching", "--quiet", "--silent", "--binary", "--text", "--recursive", "--dereference-recursive", "--files-without-match",
-         "--files-with-matches", "--count", "--initial-tab", "--null", "--color", "--colour", "--no-group-separator"],
+         "--files-with-matches", "--count", "--initial-tab", "--null", "--color", "--colour", "--no-group-separator", "--unix-byte-offsets"],
         ["--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--directories", "--devices", "--include", "--exclude",
          "--exclude-from", "--exclude-dir", "--label", "--binary-files", "--group-separator"]);
 
@@ -494,7 +608,8 @@ public static partial class PermissionPolicy
          "--no-line-number", "--column", "--no-column", "--heading", "--no-heading", "--with-filename", "--no-filename", "--only-matching", "--trim",
          "--stats", "--multiline", "--multiline-dotall", "--pcre2", "--null", "--null-data", "--text", "--binary", "--search-zip", "--no-messages",
          "--quiet", "--unrestricted", "--no-config", "--one-file-system", "--passthru", "--byte-offset", "--crlf", "--no-ignore-vcs", "--no-ignore-parent",
-         "--no-ignore-dot", "--no-ignore-global", "--no-ignore-exclude", "--no-ignore-files", "--no-require-git", "--pretty", "--include-zero", "--sort-files"],
+         "--no-ignore-dot", "--no-ignore-global", "--no-ignore-exclude", "--no-ignore-files", "--no-require-git", "--pretty", "--include-zero", "--sort-files",
+         "--line-buffered", "--block-buffered", "--no-unicode", "--glob-case-insensitive", "--no-pcre2-unicode"],
         ["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--type-clear", "--max-count", "--after-context",
          "--before-context", "--context", "--max-columns", "--threads", "--encoding", "--replace", "--max-depth", "--ignore-file", "--max-filesize",
          "--path-separator", "--context-separator", "--field-match-separator", "--field-context-separator", "--colors", "--color", "--sort", "--sortr",
@@ -531,7 +646,8 @@ public static partial class PermissionPolicy
             {
                 int equals = arg.IndexOf('=');
                 string option = equals < 0 ? arg : arg[..equals];
-                if (option is "--regexp" or "--file")
+                // rg --files lists the files that it would search, and takes no pattern.
+                if (option is "--regexp" or "--file" || (option == "--files" && syntax == RipgrepSyntax))
                 {
                     explicitPattern = true;
                 }
@@ -649,26 +765,27 @@ public static partial class PermissionPolicy
 
     private static HashSet<int> FindstrPatterns(List<string> args)
     {
-        // findstr takes its switches in one argument each, such as /i or /c:text. /c: gives the pattern, and
-        // /g: reads the patterns from a file. Otherwise the first other argument holds the patterns.
+        // findstr takes its switches in one argument each, such as /i or /c:text, also with - instead of /.
+        // /c: gives the pattern, and /g: reads the patterns from a file. Otherwise the first other argument
+        // holds the patterns.
         HashSet<int> patterns = [];
         bool explicitPattern = false;
         for (int i = 0; i < args.Count; i++)
         {
-            if (args[i].StartsWith("/c:", StringComparison.OrdinalIgnoreCase))
-            {
-                patterns.Add(i);
-                explicitPattern = true;
-            }
-            else if (args[i].StartsWith("/g:", StringComparison.OrdinalIgnoreCase))
+            string arg = args[i];
+            if (arg.Length >= 3 && arg[0] is '/' or '-' && arg[2] == ':' && char.ToLowerInvariant(arg[1]) is 'c' or 'g')
             {
                 explicitPattern = true;
+                if (char.ToLowerInvariant(arg[1]) == 'c')
+                {
+                    patterns.Add(i);
+                }
             }
         }
 
         if (!explicitPattern)
         {
-            int first = args.FindIndex(arg => !arg.StartsWith('/'));
+            int first = args.FindIndex(arg => !arg.StartsWith('/') && !arg.StartsWith('-'));
             if (first >= 0)
             {
                 patterns.Add(first);
@@ -685,6 +802,14 @@ public static partial class PermissionPolicy
         ["path", "literalpath", "pattern", "include", "exclude", "encoding", "context", "culture", "inputobject",
          "erroraction", "warningaction", "informationaction", "progressaction", "errorvariable", "warningvariable",
          "informationvariable", "outvariable", "outbuffer", "pipelinevariable"];
+
+    // The aliases of common parameters, which PowerShell matches exactly.
+    private static readonly Dictionary<string, string> SelectStringAliases = new(StringComparer.Ordinal)
+    {
+        ["ea"] = "erroraction", ["wa"] = "warningaction", ["infa"] = "informationaction", ["ev"] = "errorvariable",
+        ["wv"] = "warningvariable", ["iv"] = "informationvariable", ["ov"] = "outvariable", ["ob"] = "outbuffer",
+        ["pv"] = "pipelinevariable", ["proga"] = "progressaction", ["lp"] = "literalpath", ["pspath"] = "literalpath",
+    };
 
     private static HashSet<int> SelectStringPatterns(List<string> args)
     {
@@ -704,7 +829,7 @@ public static partial class PermissionPolicy
             string written = (colon < 0 ? arg[1..] : arg[1..colon]).ToLowerInvariant();
             string[] switches = [.. SelectStringSwitches.Where(s => s.StartsWith(written, StringComparison.Ordinal))];
             string[] parameters = [.. SelectStringParameters.Where(p => p.StartsWith(written, StringComparison.Ordinal))];
-            string? exact = SelectStringSwitches.Concat(SelectStringParameters).FirstOrDefault(n => n == written);
+            string? exact = SelectStringAliases.GetValueOrDefault(written) ?? SelectStringSwitches.Concat(SelectStringParameters).FirstOrDefault(n => n == written);
             if (exact is null && switches.Length + parameters.Length != 1)
             {
                 // An unknown or ambiguous parameter: the pattern can't be located.

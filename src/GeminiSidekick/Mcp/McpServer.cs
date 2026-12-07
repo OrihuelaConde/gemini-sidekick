@@ -40,7 +40,7 @@ public sealed class McpServer
 
     private static JsonObject TextResult(string text, bool isError = false) => new()
     {
-        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
+        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = Secrets.Redact(text) }),
         ["isError"] = isError,
     };
 

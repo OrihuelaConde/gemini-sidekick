@@ -16,6 +16,9 @@ public sealed class TaskManager
     private readonly ConcurrentDictionary<string, DelegatedTask> _tasks = new();
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
     private readonly SessionStore _store;
+
+    // Follow-ups run one at a time, so that two calls can't both find a session free and start a turn in it.
+    private readonly SemaphoreSlim _followUpGate = new(1, 1);
     private int _nextTask;
 
     /// <summary>Initializes a new instance of the <see cref="TaskManager"/> class.</summary>
@@ -50,6 +53,24 @@ public sealed class TaskManager
     /// <exception cref="TaskRequestException">The arguments don't describe a valid task.</exception>
     public async Task<DelegatedTask> StartAsync(string prompt, string? title, string? workingDirectory, string? sessionId, PermissionLevel? permission, string? model, string? thinking, CancellationToken cancellationToken)
     {
+        if (sessionId is null)
+        {
+            return await StartCoreAsync(prompt, title, workingDirectory, null, permission, model, thinking, cancellationToken).ConfigureAwait(false);
+        }
+
+        await _followUpGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await StartCoreAsync(prompt, title, workingDirectory, sessionId, permission, model, thinking, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _followUpGate.Release();
+        }
+    }
+
+    private async Task<DelegatedTask> StartCoreAsync(string prompt, string? title, string? workingDirectory, string? sessionId, PermissionLevel? permission, string? model, string? thinking, CancellationToken cancellationToken)
+    {
         Session session;
         List<string> notes = [];
         string text = prompt;
@@ -59,7 +80,7 @@ public sealed class TaskManager
         {
             if (!_sessions.TryGetValue(sessionId, out session!))
             {
-                session = await ResumeAsync(sessionId, notes, cancellationToken).ConfigureAwait(false);
+                session = await ResumeAsync(sessionId, permission is not null, notes, cancellationToken).ConfigureAwait(false);
             }
 
             if (session.Current is { State: TaskState.Running } running)
@@ -189,15 +210,14 @@ public sealed class TaskManager
         }
 
         task.RequestCancel();
-        await _client.CancelAsync(task.SessionId).ConfigureAwait(false);
-        await Task.WhenAny(task.Completion, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+        await StopTurnAsync(task).ConfigureAwait(false);
 
         // An agent that ignores the cancellation must not keep the task open forever.
         task.Finish(TaskState.Cancelled, "cancelled", null);
     }
 
     /// <summary>Resumes a session that the server started before the server or the agent restarted.</summary>
-    private async Task<Session> ResumeAsync(string sessionId, List<string> notes, CancellationToken cancellationToken)
+    private async Task<Session> ResumeAsync(string sessionId, bool permissionGiven, List<string> notes, CancellationToken cancellationToken)
     {
         if (_store.Find(sessionId) is not { } stored)
         {
@@ -222,9 +242,16 @@ public sealed class TaskManager
             throw new TaskRequestException($"Session '{sessionId}' ended when the server or the agent restarted, and this agent can't resume sessions. Omit sessionId to start a new conversation.");
         }
 
+        // The list of sessions is a file on disk. A level above the default comes only from the caller.
+        PermissionLevel level = stored.Permission <= _settings.DefaultPermission ? stored.Permission : _settings.DefaultPermission;
+        if (level != stored.Permission && !permissionGiven)
+        {
+            notes.Add($"The session last ran at the '{Settings.PermissionName(stored.Permission)}' level. After a restart it continues at the default '{Settings.PermissionName(level)}' level, unless the call gives a permission.");
+        }
+
         var session = new Session(stored.Id, stored.WorkingDirectory, info)
         {
-            Permission = stored.Permission,
+            Permission = level,
             Model = stored.Model,
             Thinking = stored.Thinking,
         };
@@ -250,12 +277,27 @@ public sealed class TaskManager
     {
         // The change already happened. Stopping the turn keeps the agent from making more.
         Log.Warn($"{task.Id}: the agent went beyond the '{Settings.PermissionName(task.Permission)}' permission level. Cancelling the turn.");
+        task.RequestCancel();
         _ = Task.Run(async () =>
         {
-            await _client.CancelAsync(task.SessionId).ConfigureAwait(false);
-            await Task.WhenAny(task.Completion, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+            await StopTurnAsync(task).ConfigureAwait(false);
             task.Finish(TaskState.Failed, "cancelled", null);
         });
+    }
+
+    /// <summary>Asks the agent to stop the turn of a task, and waits up to 10 seconds for the task to end.</summary>
+    /// <remarks>
+    /// The request is repeated every 2 seconds, because the server can send the prompt of a resumed turn right
+    /// after the first request, which then reaches an idle session.
+    /// </remarks>
+    private async Task StopTurnAsync(DelegatedTask task)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+        while (task.State == TaskState.Running && DateTime.UtcNow < deadline)
+        {
+            await _client.CancelAsync(task.SessionId).ConfigureAwait(false);
+            await Task.WhenAny(task.Completion, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
+        }
     }
 
     private static string Summarize(string prompt)
@@ -292,15 +334,13 @@ public sealed class TaskManager
         double inputTokens = 0, outputTokens = 0;
         int turns = 0;
 
-        // The usage note goes in before the task finishes, because a waiting caller renders it right away.
+        // The usage note goes in with the final state, because a waiting caller renders the task right away.
         void Finish(TaskState state, string? stopReason, string? error)
         {
-            if (inputTokens > 0 || outputTokens > 0)
-            {
-                task.AddNote($"Token usage: {inputTokens:0} input, {outputTokens:0} output{(turns > 1 ? $", in {turns} turns" : "")}.");
-            }
-
-            task.Finish(state, stopReason, error);
+            string? note = inputTokens > 0 || outputTokens > 0
+                ? $"Token usage: {inputTokens:0} input, {outputTokens:0} output{(turns > 1 ? $", in {turns} turns" : "")}."
+                : null;
+            task.Finish(state, stopReason, error, note);
         }
 
         try
@@ -318,10 +358,10 @@ public sealed class TaskManager
                     "error" or "refusal" => TaskState.Failed,
                     _ => TaskState.Completed,
                 };
-                if (outcome.Obj("usage") is { } usage && usage.Num("inputTokens") is { } input && usage.Num("outputTokens") is { } output)
+                if (outcome.Obj("usage") is { } usage)
                 {
-                    inputTokens += input;
-                    outputTokens += output;
+                    inputTokens += usage.Num("inputTokens") ?? 0;
+                    outputTokens += usage.Num("outputTokens") ?? 0;
                 }
 
                 // Antigravity reports a failure of its service as the text of the answer, and ends the turn normally.
@@ -337,12 +377,18 @@ public sealed class TaskManager
                 // the work. The server tells it why and asks it to go on, a few times.
                 if (state == TaskState.Completed && task.EndedOnDenial())
                 {
-                    if (task.Resumes < MaxResumes && !task.CancelRequested && task.State == TaskState.Running)
+                    if (task.TryBeginResume(MaxResumes))
                     {
-                        task.CountResume();
                         Log.Info($"{task.Id}: the agent stopped on a denied operation. Resuming the turn ({task.Resumes} of {MaxResumes}).");
                         text = ContinuationPrompt(task, final: task.Resumes == MaxResumes);
                         continue;
+                    }
+
+                    if (task.CancelRequested)
+                    {
+                        // The caller cancelled the task while the agent was ending the turn.
+                        Finish(task.HasViolation ? TaskState.Failed : TaskState.Cancelled, "cancelled", null);
+                        break;
                     }
 
                     state = TaskState.Failed;
@@ -457,6 +503,14 @@ public sealed class TaskManager
             allow = false;
             reason = $"the path '{outside}' is outside the working directory, and only the full-access level reads there";
             task.AddNote(OutsideNote);
+        }
+
+        // Accept-edits changes files only inside the working directory.
+        if (allow && task.Permission == PermissionLevel.AcceptEdits && kind is "edit" or "delete" or "move"
+            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path)) is { } target)
+        {
+            allow = false;
+            reason = $"the path '{target}' is outside the working directory, and only the full-access level changes files there";
         }
 
         task.RecordPermission(toolCallId, title, kind, allow, reason);

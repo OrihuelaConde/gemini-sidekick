@@ -271,6 +271,8 @@ public sealed class AgentProcess : IDisposable
             StandardInputEncoding = new System.Text.UTF8Encoding(false),
         };
 
+        // The agent and every command that it runs inherit this environment, so the server's own key stays out of it.
+        info.Environment.Remove("GEMINI_SIDEKICK_API_KEY");
         foreach ((string name, string value) in environment ?? new Dictionary<string, string>())
         {
             info.Environment[name] = value;
@@ -405,8 +407,10 @@ public sealed class AgentProcess : IDisposable
     {
         try
         {
-            while (await _process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
+            while (await _process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } raw)
             {
+                // The agent can print the API key, for example in a request URL.
+                string line = Secrets.Redact(raw);
                 Stderr.Add(line);
                 Log.Debug($"agent stderr: {line}");
             }
