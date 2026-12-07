@@ -41,7 +41,18 @@ public sealed class SessionStore
     {
         lock (_gate)
         {
-            return Read()?.FirstOrDefault(session => session.Id == id);
+            return Read(repair: false)?.FirstOrDefault(session => session.Id == id);
+        }
+    }
+
+    /// <summary>Lists the most recent sessions.</summary>
+    /// <param name="count">The most sessions to return.</param>
+    /// <returns>The sessions, most recent first.</returns>
+    public IReadOnlyList<StoredSession> Recent(int count)
+    {
+        lock (_gate)
+        {
+            return [.. (Read(repair: false) ?? []).Take(count)];
         }
     }
 
@@ -58,7 +69,7 @@ public sealed class SessionStore
                 return;
             }
 
-            if (Read() is not { } sessions)
+            if (Read(repair: true) is not { } sessions)
             {
                 return;
             }
@@ -89,7 +100,7 @@ public sealed class SessionStore
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-                return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+                return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             catch (IOException) when (DateTime.UtcNow < deadline)
             {
@@ -104,7 +115,8 @@ public sealed class SessionStore
 
     /// <summary>Reads the list.</summary>
     /// <returns>The sessions, most recent first, or <see langword="null"/> if the file exists and can't be read.</returns>
-    private List<StoredSession>? Read()
+    /// <param name="repair">Whether to set a damaged file aside. Only a caller that holds the lock file does.</param>
+    private List<StoredSession>? Read(bool repair)
     {
         if (_path is null)
         {
@@ -119,7 +131,7 @@ public sealed class SessionStore
                 return [];
             }
 
-            content = File.ReadAllText(_path);
+            content = ReadWithRetry(_path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -148,6 +160,11 @@ public sealed class SessionStore
         }
         catch (System.Text.Json.JsonException ex)
         {
+            if (!repair)
+            {
+                return [];
+            }
+
             // Keep the damaged file for a look, and start a new list.
             Log.Warn($"The list of sessions in {_path} is damaged, so it was renamed to {Path.GetFileName(_path)}.bad: {ex.Message}");
             try
@@ -160,6 +177,22 @@ public sealed class SessionStore
             }
 
             return [];
+        }
+    }
+
+    // On Windows, another server that swaps the file in at this moment makes the read fail for an instant.
+    private static string ReadWithRetry(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (IOException) when (attempt < 5)
+            {
+                Thread.Sleep(20);
+            }
         }
     }
 
@@ -203,6 +236,12 @@ public sealed class SessionStore
             try
             {
                 File.WriteAllText(temporary, new JsonObject { ["sessions"] = list }.ToJsonString() + Environment.NewLine);
+                if (!OperatingSystem.IsWindows())
+                {
+                    // The list names the user's project folders, so keep it to the user.
+                    File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+
                 File.Move(temporary, _path, overwrite: true);
             }
             finally

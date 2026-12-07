@@ -29,6 +29,7 @@ public sealed class TaskManager
         _client = client;
         _settings = settings;
         _store = new SessionStore(settings.StateDirectory);
+        DelegatedTask.AgentDataDirectory = settings.AgentDataDirectory;
         client.UpdateHandler = OnUpdate;
         client.PermissionHandler = OnPermissionRequest;
         client.DisconnectedHandler = OnDisconnected;
@@ -39,6 +40,14 @@ public sealed class TaskManager
 
     /// <summary>Gets the models that the most recent session advertised.</summary>
     public IReadOnlyList<string> KnownModels { get; private set; } = [];
+
+    /// <summary>Gets the thinking levels that the most recent session advertised.</summary>
+    public IReadOnlyList<string> KnownThinkingLevels { get; private set; } = [];
+
+    /// <summary>Lists the most recent sessions that a follow-up can continue, also after a restart.</summary>
+    /// <param name="count">The most sessions to return.</param>
+    /// <returns>The sessions, most recent first.</returns>
+    public IReadOnlyList<StoredSession> RecentSessions(int count) => _store.Recent(count);
 
     /// <summary>Starts a task in a new session or as a follow-up turn of an existing session.</summary>
     /// <param name="prompt">The task description to send to the agent.</param>
@@ -107,6 +116,7 @@ public sealed class TaskManager
             session = new Session(info.Str("sessionId")!, directory, info);
             _sessions[session.Id] = session;
             KnownModels = AcpClient.DescribeModels(info);
+            KnownThinkingLevels = AcpClient.DescribeThinkingLevels(info);
 
             // The agent can run commands in a different root than the session directory, so state it in the prompt.
             text = $"Working directory for this task: {directory}\n\n{prompt}";
@@ -290,6 +300,7 @@ public sealed class TaskManager
         };
         session = _sessions.GetOrAdd(session.Id, session);
         KnownModels = AcpClient.DescribeModels(info);
+            KnownThinkingLevels = AcpClient.DescribeThinkingLevels(info);
         notes.Add("Gemini Sidekick resumed this session, which started before the server or the agent restarted. Gemini keeps the conversation so far.");
         Log.Info($"Resumed session {session.Id} in {session.WorkingDirectory}.");
         return session;
@@ -531,7 +542,7 @@ public sealed class TaskManager
         // What the agent reads goes to its provider, so only full-access reads outside the working directory.
         // The agent's own data directory, where it keeps its plans and the user's skills, stays readable.
         if (allow && task.Permission != PermissionLevel.FullAccess && kind is "read" or "search"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path)) is { } outside)
+            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path, write: false)) is { } outside)
         {
             allow = false;
             reason = $"the path '{outside}' is outside the working directory, and only the full-access level reads there";
@@ -540,7 +551,7 @@ public sealed class TaskManager
 
         // Accept-edits changes files only inside the working directory.
         if (allow && task.Permission == PermissionLevel.AcceptEdits && kind is "edit" or "delete" or "move"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path)) is { } target)
+            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path, write: true)) is { } target)
         {
             allow = false;
             reason = $"the path '{target}' is outside the working directory, and only the full-access level changes files there";
@@ -574,17 +585,29 @@ public sealed class TaskManager
             }
         }
 
+        // Tools name their paths in different ways, so take every argument whose name says that it holds one,
+        // also when the value is a list.
         foreach (JsonObject? input in new[] { toolCall.Obj("rawInput"), toolCall.Obj("args") })
         {
-            foreach (string key in new[] { "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "path", "file_path" })
+            foreach ((string key, JsonNode? value) in input ?? [])
             {
-                if (input.Str(key) is { Length: > 0 } path)
+                if (!PathKeyWords.Any(word => key.Contains(word, StringComparison.OrdinalIgnoreCase)))
                 {
-                    yield return path;
+                    continue;
+                }
+
+                foreach (JsonNode? item in value is JsonArray list ? [.. list] : (JsonNode?[])[value])
+                {
+                    if (item is JsonValue text && text.TryGetValue(out string? path) && path.Length > 0)
+                    {
+                        yield return path;
+                    }
                 }
             }
         }
     }
+
+    private static readonly string[] PathKeyWords = ["path", "file", "dir", "folder", "target", "dest", "source", "uri"];
 
     private void OnDisconnected(string reason)
     {

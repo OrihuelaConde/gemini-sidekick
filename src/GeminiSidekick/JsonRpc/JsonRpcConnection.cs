@@ -317,7 +317,7 @@ public sealed class JsonRpcConnection
 
     private static JsonObject BuildError(int code, string message, JsonNode? data)
     {
-        var error = new JsonObject { ["code"] = code, ["message"] = message };
+        var error = new JsonObject { ["code"] = code, ["message"] = Secrets.Redact(message) };
         if (data is not null)
         {
             error["data"] = data.DeepClone();

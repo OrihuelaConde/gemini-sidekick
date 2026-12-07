@@ -29,7 +29,9 @@ public static class Program
           GEMINI_SIDEKICK_AGY_PATH             Agent executable. Default: agy
           GEMINI_SIDEKICK_AGY_ARGS             Agent arguments. Default: acp
           GEMINI_SIDEKICK_AGY_DATA_DIR         Agent data directory under ~/.gemini that the server manages. Default: gemini-sidekick
-          GEMINI_SIDEKICK_AUTH_METHOD          ACP sign-in method. Default: oauth-personal
+          GEMINI_SIDEKICK_AUTH_METHOD          ACP sign-in method. Default: oauth-personal, or gemini-api-key with a key
+          GEMINI_SIDEKICK_API_KEY              Gemini API key, to sign in with it instead of the Google sign-in.
+          GEMINI_SIDEKICK_STATE_DIR            Directory of the list of sessions to resume after a restart. 'none' keeps it in memory.
           GEMINI_SIDEKICK_DEFAULT_PERMISSION   read-only, accept-edits, or full-access. Default: read-only
           GEMINI_SIDEKICK_DEFAULT_MODEL        Model for tasks that don't name one.
           GEMINI_SIDEKICK_DEFAULT_WAIT         Seconds that a blocking delegation waits. Default: 240
@@ -44,8 +46,9 @@ public static class Program
     /// <returns>The process exit code.</returns>
     public static async Task<int> Main(string[] args)
     {
-        Log.Configure(Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_LOG_LEVEL"), Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_LOG_FILE"));
+        // The settings register the API key as a secret, which must happen before the first line is logged.
         Settings settings = Settings.FromEnvironment();
+        Log.Configure(Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_LOG_LEVEL"), Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_LOG_FILE"));
 
         switch (args.FirstOrDefault())
         {
@@ -75,6 +78,27 @@ public static class Program
         await using var client = new AcpClient(settings);
         var tasks = new TaskManager(client, settings);
         var server = new McpServer(Console.OpenStandardInput(), Console.OpenStandardOutput(), client, tasks, settings);
+
+        // On Windows, a job object ends the agent with the server. Elsewhere, a client that stops the server
+        // with a signal would leave the agent running, so stop it first.
+        void OnSignal(System.Runtime.InteropServices.PosixSignalContext context)
+        {
+            context.Cancel = true;
+            Log.Info($"Received {context.Signal}. Stopping the agent.");
+            try
+            {
+                client.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
+            }
+            catch (Exception ex) when (ex is AggregateException or ObjectDisposedException)
+            {
+            }
+
+            Environment.Exit(0);
+        }
+
+        using var terminate = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGTERM, OnSignal);
+        using var interrupt = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGINT, OnSignal);
+        using var hangUp = System.Runtime.InteropServices.PosixSignalRegistration.Create(System.Runtime.InteropServices.PosixSignal.SIGHUP, OnSignal);
 
         Log.Info($"Gemini Sidekick {Version} is serving MCP over stdio.");
         await server.RunAsync().ConfigureAwait(false);

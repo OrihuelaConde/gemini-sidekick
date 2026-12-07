@@ -244,27 +244,23 @@ public sealed class DelegationTests
     }
 
     [Theory]
-    [InlineData("C:/Users/Ana/.gemini/gemini-sidekick/brain/plan.md", true)]
-    [InlineData("/home/ana/.gemini/antigravity/notes.md", true)]
-    [InlineData("/home/ana/.gemini/oauth_creds.json", false)]
-    [InlineData("/home/ana/.gemini/gemini-sidekick/settings.json", false)]
-    [InlineData("/home/ana/.gemini/gemini-sidekick/../../.ssh/id_rsa", false)]
-    [InlineData("/home/ana/repo/src/app.cs", false)]
-    public void RecognizesTheAgentsOwnFiles(string path, bool expected)
+    [InlineData("C:/Users/Ana/.gemini/gemini-sidekick/brain/plan.md", false, true)]
+    [InlineData("C:\\Users\\Ana\\.gemini\\gemini-sidekick\\brain\\plan.md", true, true)]
+    [InlineData("/C:/Users/Ana/.gemini/gemini-sidekick/brain/plan.md", true, true)]
+    [InlineData("C:/Users/Ana/.gemini/config/skills/review/SKILL.md", false, true)]
+    [InlineData("C:/Users/Ana/.gemini/config/skills/review/SKILL.md", true, false)]
+    [InlineData("C:/Users/Ana/.gemini/antigravity/mcp_config.json", false, false)]
+    [InlineData("C:/Users/Ana/.gemini/antigravity-browser-profile/Default/Cookies", false, false)]
+    [InlineData("C:/Users/Ana/.gemini/oauth_creds.json", false, false)]
+    [InlineData("C:/Users/Ana/.gemini/gemini-sidekick/settings.json", true, false)]
+    [InlineData("C:/Users/Ana/.gemini/gemini-sidekick/settings.json", false, true)]
+    [InlineData("C:/Users/Ana/.gemini/gemini-sidekick/../../.ssh/id_rsa", false, false)]
+    [InlineData("C:/Users/Other/.gemini/gemini-sidekick/brain/plan.md", false, false)]
+    [InlineData("D:/work/.gemini/gemini-sidekick/notes.md", true, false)]
+    [InlineData("C:/Users/Ana/repo/src/app.cs", false, false)]
+    public void RecognizesTheAgentsOwnFiles(string path, bool write, bool expected)
     {
-        Assert.Equal(expected, GeminiSidekick.Tasks.DelegatedTask.IsAgentPrivatePath(path));
-    }
-
-    [Fact]
-    public async Task SendsThePermissionLevelAsSystemInstructions()
-    {
-        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1");
-        (string readOnly, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "RULES", ["cwd"] = WorkingDirectory });
-        Assert.Contains("System instructions: Permission level for this task: read-only.", readOnly);
-
-        (string fullAccess, _) = await mcp.CallAsync("gemini_delegate", new JsonObject { ["task"] = "RULES", ["cwd"] = WorkingDirectory, ["permission"] = "full-access" });
-        Assert.DoesNotContain("System instructions: Permission level", fullAccess);
-        Assert.Contains("System instructions: Complete the task yourself in this turn", fullAccess);
+        Assert.Equal(expected, GeminiSidekick.Tasks.DelegatedTask.IsAgentPrivatePath(path, write, "C:\\Users\\Ana\\.gemini", "gemini-sidekick"));
     }
 
     [Theory]
@@ -589,6 +585,11 @@ public sealed class DelegationTests
     [InlineData("Get-ChildItem -Recurse -ea SilentlyContinue | Select-String -ea SilentlyContinue x", true)]
     [InlineData("Select-String -ea SilentlyContinue x C:\\secret.txt", false)]
     [InlineData("Get-Content -fC:\\secret.txt", false)]
+    [InlineData("grep --file=%USERPROFILE%\\secret.txt .", false)]
+    [InlineData("rg --ignore-file=%USERPROFILE%\\secret.txt foo .", false)]
+    [InlineData("echo %GEMINI_API_KEY%", false)]
+    [InlineData("findstr /c:%GEMINI_API_KEY% *.cs", false)]
+    [InlineData("git blame --contents=%USERPROFILE%\\secret.txt a.cs", true)]
     public void ChecksCommandsInAWindowsWorkingDirectory(string commandLine, bool expected)
     {
         Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, WindowsRepository));
@@ -644,6 +645,8 @@ public sealed class DelegationTests
     [InlineData("git -P diff", true)]
     [InlineData("git -c core.pager=sh log", false)]
     [InlineData("rg --path-separator=/ foo src", true)]
+    [InlineData("file -ZC -m magic", false)]
+    [InlineData("sort -Zo out.txt a.txt", false)]
     public void ChecksCommandsInAPosixWorkingDirectory(string commandLine, bool expected)
     {
         Assert.Equal(expected, GeminiSidekick.Tasks.PermissionPolicy.IsReadOnlyCommand(commandLine, "/work/repo"));

@@ -64,6 +64,11 @@ public static partial class PermissionPolicy
     // Global git options that change nothing but the output.
     private static readonly HashSet<string> SafeGitOptions = new(StringComparer.Ordinal) { "--no-pager", "-P", "--no-optional-locks" };
 
+    private static readonly HashSet<string> SortObjectParameters = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "-Property", "-Descending", "-Unique", "-CaseSensitive", "-Culture", "-Stable",
+    };
+
     private static readonly string[] UnsafeFindPrefixes = ["-exec", "-ok", "-delete", "-fprint", "-fls"];
 
     private enum Dialect
@@ -377,15 +382,16 @@ public static partial class PermissionPolicy
 
                 // GNU sort -o and tree -o write the output to a file, also inside a group such as -uo.
                 // Windows sort writes a file with /o and temporary files where /t says.
-                "sort" => ShortGroupHas(text, 'o', flags: "bdfghimMnrRscCuVz", values: "ktTS")
+                // In PowerShell, sort is Sort-Object. GNU sort rejects these parameter names, so they are safe in both.
+                "sort" => (!SortObjectParameters.Contains(text) && ShortGroupHas(text, 'o', values: "ktTS"))
                     || text.StartsWith("/o", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/t", StringComparison.OrdinalIgnoreCase),
-                "tree" => ShortGroupHas(text, 'o', flags: "adlfxRiIshugDFqNQpvtcUrCASnXJ", values: "LPIHT"),
+                "tree" => ShortGroupHas(text, 'o', values: "LPIHT"),
 
                 // file -C compiles a magic file and writes the result.
-                "file" => ShortGroupHas(text, 'C', flags: "bcdEhiklLNnprsvz0S", values: "efFmP"),
+                "file" => ShortGroupHas(text, 'C', values: "efFmP"),
 
                 // git grep -O opens the matching files with a program, and takes the program in the same argument.
-                "git grep" => ShortGroupHas(text, 'O', flags: "aiIwvhHlLzcnopqWFEGPr0123456789", values: "efABCm"),
+                "git grep" => ShortGroupHas(text, 'O', values: "efABCm"),
                 _ => false,
             };
             if (unsafeOption)
@@ -399,7 +405,7 @@ public static partial class PermissionPolicy
 
     /// <summary>Determines whether a group of short options, such as <c>-uo</c>, holds an option.</summary>
     /// <remarks>The scan stops at an option that takes a value, because the rest of the group is that value.</remarks>
-    private static bool ShortGroupHas(string text, char option, string flags, string values)
+    private static bool ShortGroupHas(string text, char option, string values)
     {
         if (text.Length < 2 || text[0] != '-' || text[1] == '-')
         {
@@ -413,7 +419,9 @@ public static partial class PermissionPolicy
                 return true;
             }
 
-            if (values.Contains(c) || !flags.Contains(c))
+            // The rest of the group is the value of this option. A flag that the list doesn't know doesn't end
+            // the scan, so that it can't hide the option behind it.
+            if (values.Contains(c))
             {
                 return false;
             }
@@ -446,6 +454,13 @@ public static partial class PermissionPolicy
             if (arguments[i].Expands)
             {
                 return CommandVerdict.Rejected($"the argument '{token}' uses a variable, which can point outside the working directory. Write the path relative to the working directory instead", outside: true);
+            }
+
+            // The Windows command prompt expands %NAME% anywhere, also in text and in search patterns, and the
+            // agent's environment can hold an API key. A git format, such as --format=%h%n, isn't a reference.
+            if (windowsDirectory && !git && EnvironmentReference().IsMatch(token))
+            {
+                return CommandVerdict.Rejected($"the argument '{token}' holds an environment variable reference (%NAME%), which the Windows command prompt expands. Write the text or the path literally", outside: true);
             }
 
             if (noPaths || patterns.Contains(i))

@@ -615,8 +615,8 @@ public sealed partial class DelegatedTask
         if (record.Status == "completed"
             && !record.Approved
             && PermissionPolicy.IsMutation(record.Kind)
-            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => !PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path) && !IsScratchPath(path))))
-            && !(record.Paths.Count > 0 && record.Paths.All(path => IsAgentPrivatePath(path) || IsScratchPath(path))))
+            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => !PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path, write: true) && !IsScratchPath(path))))
+            && !(record.Paths.Count > 0 && record.Paths.All(path => IsAgentPrivatePath(path, write: true) || IsScratchPath(path))))
         {
             record.Violation = true;
         }
@@ -638,26 +638,53 @@ public sealed partial class DelegatedTask
         return normalized;
     }
 
-    /// <summary>Determines whether a path is in the agent's own data directory, where it keeps plans and notes.</summary>
+    /// <summary>
+    /// Gets or sets the name of the agent data directory under <c>~/.gemini</c> that the server manages, or
+    /// <see langword="null"/> when the agent runs with its own.
+    /// </summary>
+    public static string? AgentDataDirectory { get; set; } = "gemini-sidekick";
+
+    /// <summary>Determines whether a path is one of the agent's own files, where it keeps plans, notes, and skills.</summary>
+    /// <param name="path">The path that the agent reported.</param>
+    /// <param name="write"><see langword="true"/> to ask about a change, <see langword="false"/> about a read.</param>
+    /// <returns><see langword="true"/> if the permission level doesn't apply to the path.</returns>
+    public static bool IsAgentPrivatePath(string path, bool write) =>
+        IsAgentPrivatePath(path, write, Acp.AgentProcess.GeminiHome(), AgentDataDirectory);
+
+    /// <summary>Determines whether a path is one of the agent's own files, for a given home and data directory.</summary>
+    /// <param name="path">The path that the agent reported.</param>
+    /// <param name="write"><see langword="true"/> to ask about a change, <see langword="false"/> about a read.</param>
+    /// <param name="geminiHome">The full path of <c>~/.gemini</c>, or <see langword="null"/> if there is no home directory.</param>
+    /// <param name="dataDirectory">The name of the agent data directory that the server manages, or <see langword="null"/>.</param>
+    /// <returns><see langword="true"/> if the permission level doesn't apply to the path.</returns>
     /// <remarks>
-    /// Only folders inside <c>~/.gemini</c> count, not the files at its top, where other Google tools keep their
-    /// sign-in. A path that climbs with <c>..</c> doesn't count, and neither does a <c>settings.json</c> file,
-    /// because the agent's settings hold the permission mode that the server relies on.
+    /// The agent's own files are the ones in its data directory under <c>~/.gemini</c>. For reads, the folder
+    /// of skills and rules, <c>~/.gemini/config</c>, counts too. Everything else under <c>~/.gemini</c> doesn't:
+    /// other folders hold the sign-in of other Google tools, a browser profile, and the user's own
+    /// conversations. A path that climbs with <c>..</c> doesn't count, and neither does a change to a
+    /// <c>settings.json</c> file, because the agent's settings hold the permission mode that the server relies on.
     /// </remarks>
-    public static bool IsAgentPrivatePath(string path)
+    public static bool IsAgentPrivatePath(string path, bool write, string? geminiHome, string? dataDirectory)
     {
-        string normalized = path.Replace('\\', '/');
-        int start = normalized.IndexOf("/.gemini/", StringComparison.OrdinalIgnoreCase);
-        if (start < 0)
+        string normalized = NormalizePath(path);
+        if (geminiHome is null || normalized.Split('/').Any(segment => segment is ".." or ".") || !PermissionPolicy.IsInside(normalized, geminiHome))
         {
             return false;
         }
 
-        string[] segments = normalized.Split('/');
-        string rest = normalized[(start + "/.gemini/".Length)..];
-        return !segments.Any(segment => segment is ".." or ".")
-            && rest.Contains('/')
-            && !normalized.EndsWith("/settings.json", StringComparison.OrdinalIgnoreCase);
+        string home = NormalizePath(geminiHome).TrimEnd('/');
+        string[] rest = normalized.Length > home.Length ? normalized[(home.Length + 1)..].Split('/', StringSplitOptions.RemoveEmptyEntries) : [];
+        if (rest.Length < 2)
+        {
+            return false;
+        }
+
+        // Without a directory of its own, the agent uses the ones of the Antigravity CLI.
+        string[] own = dataDirectory is null ? ["antigravity-cli", "antigravity"] : [dataDirectory];
+        bool inOwn = own.Contains(rest[0], StringComparer.OrdinalIgnoreCase);
+        return write
+            ? inOwn && !rest[^1].Equals("settings.json", StringComparison.OrdinalIgnoreCase)
+            : inOwn || rest[0].Equals("config", StringComparison.OrdinalIgnoreCase);
     }
 
     // A working directory inside the temporary directory holds the user's files, not the agent's scratch files.
@@ -697,7 +724,7 @@ public sealed partial class DelegatedTask
             text.AppendLine("Tell the user, and review or revert these changes before you continue.");
         }
 
-        List<string> edited = [.. calls.Where(c => !c.Denied && c.Status == "completed" && c.Kind is "edit" or "delete" or "move").SelectMany(c => c.Paths).Where(path => !IsAgentPrivatePath(path)).Distinct(StringComparer.OrdinalIgnoreCase)];
+        List<string> edited = [.. calls.Where(c => !c.Denied && c.Status == "completed" && c.Kind is "edit" or "delete" or "move").SelectMany(c => c.Paths).Where(path => !IsAgentPrivatePath(path, write: true)).Distinct(StringComparer.OrdinalIgnoreCase)];
         if (edited.Count > 0)
         {
             text.AppendLine("Files changed:");

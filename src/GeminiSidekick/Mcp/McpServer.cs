@@ -26,7 +26,8 @@ public sealed class McpServer
         "Run a delegation in the background, as you would a subagent, unless your next step needs its result. " +
         "Where the client runs MCP tasks in the background, gemini_delegate does that by default and the result arrives as a notification. " +
         "Elsewhere, pass mode \"async\" and call gemini_task_status later. " +
-        "Start with the read-only permission level and widen it only when the task needs to change files or run commands. " +
+        "Start with the read-only permission level and widen it only when the task needs to change files or run commands, " +
+        "and confirm with the user before you use accept-edits or full-access, unless they already asked for it. " +
         "Review Gemini's output before relying on it.";
 
     // The identifiers of the tasks that the server returned as MCP tasks. They carry a part that is unique to
@@ -205,6 +206,9 @@ public sealed class McpServer
         }
     }
 
+    // Accepts the identifier of an MCP task where the tools expect the task's own, such as task-1.
+    private string OwnTaskId(string id) => id.EndsWith("-" + _instance, StringComparison.Ordinal) ? id[..^(_instance.Length + 1)] : id;
+
     private (string Id, DelegatedTask Task) FindMcpTask(JsonNode? parameters) =>
         parameters.Str("taskId") is { } id && id.EndsWith("-" + _instance, StringComparison.Ordinal) && _tasks.Find(id[..^(_instance.Length + 1)]) is { } task
             ? (id, task)
@@ -228,7 +232,7 @@ public sealed class McpServer
             ["status"] = state switch { TaskState.Running => "working", TaskState.Cancelled => "cancelled", _ => "completed" },
             ["statusMessage"] = state switch
             {
-                TaskState.Running => task.Activity,
+                TaskState.Running => Secrets.Redact(task.Activity),
                 TaskState.Cancelled => $"The task was cancelled. To read what Gemini wrote before that, call gemini_task_status with taskId \"{task.Id}\".",
                 TaskState.Failed => "Failed",
                 _ => "Done",
@@ -265,7 +269,7 @@ public sealed class McpServer
 
                 case ToolCatalog.TaskStatus:
                 {
-                    DelegatedTask task = _tasks.Get(RequireString(arguments, "taskId"));
+                    DelegatedTask task = _tasks.Get(OwnTaskId(RequireString(arguments, "taskId")));
                     double wait = Math.Clamp(arguments.Num("waitSeconds") ?? 0, 0, 3600);
                     await WaitAsync(task, TimeSpan.FromSeconds(wait), progressToken, cancellationToken).ConfigureAwait(false);
                     string report = task.Render(out TaskState state);
@@ -274,7 +278,7 @@ public sealed class McpServer
 
                 case ToolCatalog.TaskCancel:
                 {
-                    DelegatedTask task = _tasks.Get(RequireString(arguments, "taskId"));
+                    DelegatedTask task = _tasks.Get(OwnTaskId(RequireString(arguments, "taskId")));
                     await _tasks.CancelAsync(task).ConfigureAwait(false);
                     return TextResult(task.Render());
                 }
@@ -372,7 +376,7 @@ public sealed class McpServer
                 {
                     ["progressToken"] = progressToken.DeepClone(),
                     ["progress"] = ++tick,
-                    ["message"] = task.Activity,
+                    ["message"] = Secrets.Redact(task.Activity),
                 };
                 try
                 {
@@ -425,6 +429,11 @@ public sealed class McpServer
         text.AppendLine($"Default permission: {Settings.PermissionName(_settings.DefaultPermission)}");
         text.AppendLine($"Default model: {_settings.DefaultModel ?? "the agent's current model"}");
         text.AppendLine($"Models: {(_tasks.KnownModels.Count == 0 ? "unknown until the first task starts" : string.Join(", ", _tasks.KnownModels))}");
+        if (_tasks.KnownThinkingLevels.Count > 0)
+        {
+            text.AppendLine($"Thinking levels: {string.Join(", ", _tasks.KnownThinkingLevels)}");
+        }
+
         text.AppendLine($"Working directory: {Environment.CurrentDirectory}");
 
         List<DelegatedTask> tasks = [.. _tasks.Tasks];
@@ -433,6 +442,16 @@ public sealed class McpServer
         {
             string activity = task.State == TaskState.Running ? $" | {task.Activity}" : "";
             text.AppendLine($"- {task.Id} [{task.State.ToString().ToLowerInvariant()}] {task.Title} (session {task.SessionId}){activity}");
+        }
+
+        IReadOnlyList<StoredSession> sessions = _client.CanResumeSessions || failure is not null ? _tasks.RecentSessions(5) : [];
+        if (sessions.Count > 0)
+        {
+            text.AppendLine().AppendLine("Recent sessions, which a follow-up can continue with sessionId:");
+            foreach (StoredSession session in sessions)
+            {
+                text.AppendLine($"- {session.Id} in {session.WorkingDirectory} ({Settings.PermissionName(session.Permission)})");
+            }
         }
 
         return text.ToString().TrimEnd();

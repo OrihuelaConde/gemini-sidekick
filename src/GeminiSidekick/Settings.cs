@@ -98,7 +98,8 @@ public sealed class Settings
         string? managedDirectory = dataDirectory switch
         {
             null => arguments is null ? defaults.AgentDataDirectory : null,
-            "" or "none" or "off" => null,
+            "" => null,
+            _ when dataDirectory.Equals("none", StringComparison.OrdinalIgnoreCase) || dataDirectory.Equals("off", StringComparison.OrdinalIgnoreCase) => null,
             _ => dataDirectory,
         };
         return new Settings
@@ -111,7 +112,7 @@ public sealed class Settings
             // A key of the server's own means an API-key sign-in, unless another method is set explicitly.
             AuthMethod = Read("GEMINI_SIDEKICK_AUTH_METHOD") ?? (apiKey is null ? defaults.AuthMethod : "gemini-api-key"),
             StateDirectory = Read("GEMINI_SIDEKICK_STATE_DIR") is { } state
-                ? (state is "none" or "off" ? null : state)
+                ? (state.Equals("none", StringComparison.OrdinalIgnoreCase) || state.Equals("off", StringComparison.OrdinalIgnoreCase) ? null : state)
                 : DefaultStateDirectory(),
             DefaultPermission = TryParsePermission(Read("GEMINI_SIDEKICK_DEFAULT_PERMISSION"), out PermissionLevel level) ? level : defaults.DefaultPermission,
             DefaultModel = Read("GEMINI_SIDEKICK_DEFAULT_MODEL"),
