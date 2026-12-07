@@ -173,7 +173,7 @@ public static partial class PermissionPolicy
     /// <param name="additionalDirectories">The directories that the task can read besides its working directory.</param>
     /// <param name="allowedCommands">The exact command lines that the user approved for the task.</param>
     /// <returns>The instructions.</returns>
-    public static string Instructions(PermissionLevel level, IReadOnlyList<string> additionalDirectories, IReadOnlyList<string> allowedCommands)
+    public static string Instructions(PermissionLevel level, IReadOnlyList<string> additionalDirectories, IReadOnlyList<string> allowedCommands, bool asksUser = false)
     {
         string text = Instructions(level);
         if (level != PermissionLevel.FullAccess && additionalDirectories.Count > 0)
@@ -186,6 +186,12 @@ public static partial class PermissionPolicy
         {
             text += " The user also approved these commands, which you can run to check your work. Write each exactly as it is here, alone on the command line, "
                 + "from the working directory: " + string.Join("; ", allowedCommands.Select(command => $"`{command}`")) + ".";
+        }
+
+        if (asksUser && level != PermissionLevel.FullAccess)
+        {
+            text += " In this task, when the work truly needs one operation beyond these limits, attempt it once instead of only describing it: "
+                + "the user is then asked, and may allow that one operation. If it is denied, go on without it.";
         }
 
         return text;

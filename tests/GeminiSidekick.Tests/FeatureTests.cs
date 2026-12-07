@@ -373,7 +373,7 @@ public sealed class FeatureTests
         Assert.Contains("read-only", text);
 
         JsonNode review = await mcp.RequestAsync("prompts/get", new JsonObject { ["name"] = "review" });
-        Assert.Contains("the uncommitted changes of this repository", (string)review["messages"]![0]!["content"]!["text"]!);
+        Assert.Contains("with the gemini_delegate tool, of the uncommitted changes of this repository. Use permission", (string)review["messages"]![0]!["content"]!["text"]!);
 
         JsonNode missing = await mcp.StatelessAsync("prompts/get", new JsonObject { ["name"] = "delegate" });
         Assert.Equal(-32602, (int)missing["error"]!["code"]!);

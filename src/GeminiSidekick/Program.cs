@@ -38,6 +38,8 @@ public static class Program
           GEMINI_SIDEKICK_DEFAULT_THINKING     Thinking level for new sessions that don't name one, such as low or high.
           GEMINI_SIDEKICK_DEFAULT_WAIT         Seconds that a blocking delegation waits. Default: 240
           GEMINI_SIDEKICK_SESSION_IDLE         Seconds after which an unused session is released in the agent. Default: 1800
+          GEMINI_SIDEKICK_ASK_USER             1 makes a background task ask you before the server denies an operation. Experimental.
+          GEMINI_SIDEKICK_ASK_USER_WAIT        Seconds that a task waits for your answer. Default: 300
           GEMINI_SIDEKICK_START_TIMEOUT        Seconds to wait for the agent to start. Default: 120
           GEMINI_SIDEKICK_LOGIN_WAIT           Seconds to wait for the Google sign-in. Default: 120
           GEMINI_SIDEKICK_LOG_LEVEL            warn, info, debug, or trace. Default: info

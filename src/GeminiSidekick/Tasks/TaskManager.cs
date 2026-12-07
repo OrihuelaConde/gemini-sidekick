@@ -266,7 +266,7 @@ public sealed class TaskManager
 
         // State the level in every prompt as well: a follow-up can change the level of a session, and
         // agents other than Antigravity don't take system instructions.
-        text = $"{PermissionPolicy.Instructions(session.Permission.Value, session.AdditionalDirectories, session.AllowCommands)}\n\n{text}";
+        text = $"{PermissionPolicy.Instructions(session.Permission.Value, session.AdditionalDirectories, session.AllowCommands, request.AskUser)}\n\n{text}";
         var blocks = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text });
         foreach (JsonObject attachment in attachments)
         {
