@@ -100,6 +100,18 @@ public sealed partial class DelegatedTask
 
     public DateTime Started { get; } = DateTime.UtcNow;
 
+    /// <summary>Gets the time when the task reached a final state, or <see langword="null"/> while it runs.</summary>
+    public DateTime? Finished
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _finished;
+            }
+        }
+    }
+
     /// <summary>Gets the lifecycle state.</summary>
     public TaskState State { get; private set; } = TaskState.Running;
 

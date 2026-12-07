@@ -13,7 +13,7 @@ Ask Gemini for an independent code review with the `gemini_delegate` tool of the
    - The intent of the change, in one or two sentences.
    - The focus: correctness bugs, edge cases, security, concurrency, error handling, and missing tests. Ask it to skip style remarks.
    - The report format: findings ordered by severity, each with file, line, a concrete failure scenario, and a suggested fix. Ask it to say so plainly when it finds no problems.
-   A review takes a few minutes. If the user has other work for you meanwhile, run it in the background: from a background subagent that makes the call, or with `mode: "async"` and `gemini_task_status` later. If the user is waiting only for the review, a call that waits is fine.
+   A review takes a few minutes. Recent versions of Claude Code run it as a background task and notify you with the result, so you can go on with other work meanwhile. If the user is waiting only for the review, pass `mode: "wait"`.
 3. Verify each finding against the code before you present it. Drop the ones that don't hold, and say which ones you confirmed.
 4. Present the confirmed findings to the user. Don't apply fixes unless the user asks.
 

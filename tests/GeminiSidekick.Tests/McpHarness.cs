@@ -15,7 +15,7 @@ public sealed class McpHarness : IAsyncDisposable
     /// <param name="agentArguments">The arguments for the fake agent, such as <c>--protocol 2</c>.</param>
     /// <param name="environment">Extra environment variables for the server.</param>
     /// <returns>A connected harness.</returns>
-    public static async Task<McpHarness> StartAsync(string agentArguments = "", Dictionary<string, string>? environment = null)
+    public static async Task<McpHarness> StartAsync(string agentArguments = "", Dictionary<string, string>? environment = null, bool handshake = true)
     {
         string directory = AppContext.BaseDirectory;
         // The build workflow sets this variable to run the same tests against the Native AOT executable.
@@ -47,6 +47,11 @@ public sealed class McpHarness : IAsyncDisposable
         Process server = Process.Start(info)!;
         _ = server.StandardError.ReadToEndAsync();
         var harness = new McpHarness(server);
+        if (!handshake)
+        {
+            // A client on protocol revision 2026-07-28 sends no initialize request.
+            return harness;
+        }
 
         JsonNode result = await harness.RequestAsync("initialize", new JsonObject
         {
@@ -57,6 +62,32 @@ public sealed class McpHarness : IAsyncDisposable
         Assert.Equal("2025-06-18", (string?)result["protocolVersion"]);
         await harness.SendAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/initialized" });
         return harness;
+    }
+
+    /// <summary>Sends a request in the way of protocol revision 2026-07-28 and returns the whole response, which can be an error.</summary>
+    public async Task<JsonNode> StatelessAsync(string method, JsonObject? parameters = null, bool tasks = true, string version = "2026-07-28")
+    {
+        parameters ??= [];
+        parameters["_meta"] = new JsonObject
+        {
+            ["io.modelcontextprotocol/protocolVersion"] = version,
+            ["io.modelcontextprotocol/clientInfo"] = new JsonObject { ["name"] = "tests", ["version"] = "1.0" },
+            ["io.modelcontextprotocol/clientCapabilities"] = tasks
+                ? new JsonObject { ["extensions"] = new JsonObject { ["io.modelcontextprotocol/tasks"] = new JsonObject() } }
+                : new JsonObject(),
+        };
+        int id = ++_nextId;
+        await SendAsync(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        while (true)
+        {
+            string line = await _server.StandardOutput.ReadLineAsync(timeout.Token) ?? throw new IOException("The server closed its output.");
+            JsonNode message = JsonNode.Parse(line)!;
+            if (message["id"] is { } responseId && (int)responseId == id)
+            {
+                return message;
+            }
+        }
     }
 
     /// <summary>Sends a request and returns its result.</summary>

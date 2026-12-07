@@ -9,7 +9,30 @@ namespace GeminiSidekick.Mcp;
 /// <summary>Implements the Model Context Protocol (MCP) server that Claude talks to over stdio.</summary>
 public sealed class McpServer
 {
+    // Revisions that open with an initialize handshake.
     private static readonly string[] SupportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+    // The revision without a handshake: every request carries its version and the client's capabilities.
+    private const string StatelessVersion = "2026-07-28";
+    private const string VersionKey = "io.modelcontextprotocol/protocolVersion";
+    private const string CapabilitiesKey = "io.modelcontextprotocol/clientCapabilities";
+    private const string TasksExtension = "io.modelcontextprotocol/tasks";
+    private const int UnsupportedProtocolVersion = -32022;
+
+    private const string Instructions =
+        "Gemini Sidekick delegates tasks to Google Gemini models through the Antigravity agent. " +
+        "Call gemini_delegate with a self-contained task and let the agent do the work with its own tools. " +
+        "Gemini doesn't see this conversation. Delegate whole units of work, not a stream of small prompts. " +
+        "Run a delegation in the background, as you would a subagent, unless your next step needs its result. " +
+        "Where the client runs MCP tasks in the background, gemini_delegate does that by default and the result arrives as a notification. " +
+        "Elsewhere, call it from a background subagent, or pass mode \"async\" and call gemini_task_status later. " +
+        "Start with the read-only permission level and widen it only when the task needs to change files or run commands. " +
+        "Review Gemini's output before relying on it.";
+
+    // The identifiers of the tasks that the server returned as MCP tasks. They carry a part that is unique to
+    // this process, so that a client that asks again after a restart doesn't get another task's result.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DelegatedTask> _mcpTasks = new();
+    private readonly string _instance = Guid.NewGuid().ToString("N")[..8];
 
     private readonly JsonRpcConnection _connection;
     private readonly AcpClient _client;
@@ -57,7 +80,53 @@ public sealed class McpServer
         }
     }
 
+    private static JsonObject ServerInfo() => new() { ["name"] = "gemini-sidekick", ["title"] = "Gemini Sidekick", ["version"] = Program.Version };
+
+    /// <summary>Serves a request in the way of the protocol revision that it uses.</summary>
+    /// <remarks>
+    /// A request with a protocol version in its <c>_meta</c> uses the revision without a handshake, where each
+    /// result says its type and the client states its capabilities in every request. Any other request belongs
+    /// to a client that opened with <c>initialize</c>.
+    /// </remarks>
     private async Task<JsonNode?> OnRequestAsync(string method, JsonNode? parameters, CancellationToken cancellationToken)
+    {
+        JsonObject? meta = parameters.Obj("_meta");
+        string? version = meta.Str(VersionKey);
+        if (version is null && method != "server/discover")
+        {
+            return await HandleAsync(method, parameters, tasks: false, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (version is not null && version != StatelessVersion)
+        {
+            var supported = new JsonArray();
+            foreach (string known in (string[])[StatelessVersion, .. SupportedVersions])
+            {
+                supported.Add((JsonNode)known);
+            }
+
+            throw new JsonRpcException(UnsupportedProtocolVersion, "Unsupported protocol version", new JsonObject { ["supported"] = supported, ["requested"] = version });
+        }
+
+        bool tasks = meta.Obj(CapabilitiesKey).Obj("extensions")?[TasksExtension] is not null;
+        JsonNode? result = await HandleAsync(method, parameters, tasks, cancellationToken).ConfigureAwait(false);
+        if (result is JsonObject body)
+        {
+            if (!body.ContainsKey("resultType"))
+            {
+                body["resultType"] = "complete";
+            }
+
+            if (!body.ContainsKey("_meta"))
+            {
+                body["_meta"] = new JsonObject { ["io.modelcontextprotocol/serverInfo"] = ServerInfo() };
+            }
+        }
+
+        return result;
+    }
+
+    private async Task<JsonNode?> HandleAsync(string method, JsonNode? parameters, bool tasks, CancellationToken cancellationToken)
     {
         switch (method)
         {
@@ -67,15 +136,20 @@ public sealed class McpServer
                 {
                     ["protocolVersion"] = requested is not null && SupportedVersions.Contains(requested) ? requested : SupportedVersions[0],
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = false } },
-                    ["serverInfo"] = new JsonObject { ["name"] = "gemini-sidekick", ["title"] = "Gemini Sidekick", ["version"] = Program.Version },
-                    ["instructions"] =
-                        "Gemini Sidekick delegates tasks to Google Gemini models through the Antigravity agent. " +
-                        "Call gemini_delegate with a self-contained task and let the agent do the work with its own tools. " +
-                        "Gemini doesn't see this conversation. Delegate whole units of work, not a stream of small prompts. " +
-                        "Run a delegation in the background, as you would a subagent, unless your next step needs its result: " +
-                        "from a background subagent that makes the call, or with mode \"async\" and gemini_task_status later. " +
-                        "Start with the read-only permission level and widen it only when the task needs to change files or run commands. " +
-                        "Review Gemini's output before relying on it.",
+                    ["serverInfo"] = ServerInfo(),
+                    ["instructions"] = Instructions,
+                };
+
+            case "server/discover":
+                return new JsonObject
+                {
+                    ["supportedVersions"] = new JsonArray((JsonNode)StatelessVersion),
+                    ["capabilities"] = new JsonObject
+                    {
+                        ["tools"] = new JsonObject(),
+                        ["extensions"] = new JsonObject { [TasksExtension] = new JsonObject() },
+                    },
+                    ["instructions"] = Instructions,
                 };
 
             case "ping":
@@ -85,7 +159,36 @@ public sealed class McpServer
                 return new JsonObject { ["tools"] = ToolCatalog.Build(_settings) };
 
             case "tools/call":
-                return await CallToolAsync(parameters, cancellationToken).ConfigureAwait(false);
+                return await CallToolAsync(parameters, tasks, cancellationToken).ConfigureAwait(false);
+
+            case "tasks/get":
+                return DescribeMcpTask(FindMcpTask(parameters), "complete");
+
+            case "tasks/update":
+                // The server never asks for input, so there is nothing to apply.
+                FindMcpTask(parameters);
+                return new JsonObject();
+
+            case "tasks/cancel":
+            {
+                // Cancelling waits for the agent for up to 10 seconds. The client learns the outcome from tasks/get.
+                DelegatedTask task = FindMcpTask(parameters).Task;
+                _ = Task.Run(() => _tasks.CancelAsync(task), CancellationToken.None);
+                return new JsonObject();
+            }
+
+            case "subscriptions/listen":
+            {
+                // The list of tools never changes, so the stream only stays open until the client cancels it.
+                var acknowledged = new JsonObject
+                {
+                    ["_meta"] = new JsonObject { ["io.modelcontextprotocol/subscriptionId"] = JsonRpcConnection.CurrentRequestId?.DeepClone() },
+                    ["notifications"] = new JsonObject(),
+                };
+                await _connection.NotifyAsync("notifications/subscriptions/acknowledged", acknowledged).ConfigureAwait(false);
+                await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+                return new JsonObject();
+            }
 
             case "resources/list":
                 return new JsonObject { ["resources"] = new JsonArray() };
@@ -101,7 +204,48 @@ public sealed class McpServer
         }
     }
 
-    private async Task<JsonNode?> CallToolAsync(JsonNode? parameters, CancellationToken cancellationToken)
+    private (string Id, DelegatedTask Task) FindMcpTask(JsonNode? parameters) =>
+        parameters.Str("taskId") is { } id && _mcpTasks.TryGetValue(id, out DelegatedTask? task)
+            ? (id, task)
+            : throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown task: {parameters.Str("taskId")}");
+
+    /// <summary>Describes a delegated task as an MCP task, with its result once it ended.</summary>
+    /// <param name="entry">The MCP task identifier and the delegated task.</param>
+    /// <param name="resultType"><c>task</c> for the answer to <c>tools/call</c>, and <c>complete</c> for <c>tasks/get</c>.</param>
+    /// <remarks>
+    /// A failed delegation is a completed MCP task whose result is an error, because a failed MCP task carries
+    /// only a message, and the report of a failed delegation holds what Gemini did and how to continue.
+    /// </remarks>
+    private static JsonObject DescribeMcpTask((string Id, DelegatedTask Task) entry, string resultType)
+    {
+        DelegatedTask task = entry.Task;
+        TaskState state = task.State;
+        var description = new JsonObject
+        {
+            ["resultType"] = resultType,
+            ["taskId"] = entry.Id,
+            ["status"] = state switch { TaskState.Running => "working", TaskState.Cancelled => "cancelled", _ => "completed" },
+            ["statusMessage"] = state switch
+            {
+                TaskState.Running => task.Activity,
+                TaskState.Cancelled => $"The task was cancelled. To read what Gemini wrote before that, call gemini_task_status with taskId \"{task.Id}\".",
+                TaskState.Failed => "Failed",
+                _ => "Done",
+            },
+            ["createdAt"] = task.Started.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture),
+            ["lastUpdatedAt"] = (task.Finished ?? DateTime.UtcNow).ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture),
+            ["ttlMs"] = null,
+            ["pollIntervalMs"] = 2000,
+        };
+        if (state is TaskState.Completed or TaskState.Failed)
+        {
+            description["result"] = TextResult(task.Render(), state == TaskState.Failed);
+        }
+
+        return description;
+    }
+
+    private async Task<JsonNode?> CallToolAsync(JsonNode? parameters, bool tasks, CancellationToken cancellationToken)
     {
         string name = parameters.Str("name") ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "The tool name is missing.");
         JsonObject arguments = parameters.Obj("arguments") ?? [];
@@ -112,7 +256,7 @@ public sealed class McpServer
             switch (name)
             {
                 case ToolCatalog.Delegate:
-                    return await DelegateAsync(arguments, progressToken, cancellationToken).ConfigureAwait(false);
+                    return await DelegateAsync(arguments, progressToken, tasks, cancellationToken).ConfigureAwait(false);
 
                 case ToolCatalog.TaskStatus:
                 {
@@ -147,7 +291,7 @@ public sealed class McpServer
         }
     }
 
-    private async Task<JsonNode?> DelegateAsync(JsonObject arguments, JsonNode? progressToken, CancellationToken cancellationToken)
+    private async Task<JsonNode?> DelegateAsync(JsonObject arguments, JsonNode? progressToken, bool tasks, CancellationToken cancellationToken)
     {
         string prompt = RequireString(arguments, "task");
         PermissionLevel? permission = null;
@@ -158,7 +302,8 @@ public sealed class McpServer
                 : throw new TaskRequestException($"Unknown permission '{permissionText}'. Use read-only, accept-edits, or full-access.");
         }
 
-        string mode = arguments.Str("mode") ?? "wait";
+        // A client that runs MCP tasks gets the delegation in the background unless the call asks to wait.
+        string mode = arguments.Str("mode") ?? (tasks ? "async" : "wait");
         if (mode is not ("wait" or "async"))
         {
             throw new TaskRequestException($"Unknown mode '{mode}'. Use wait or async.");
@@ -173,6 +318,13 @@ public sealed class McpServer
             arguments.Str("model"),
             arguments.Str("thinking"),
             cancellationToken).ConfigureAwait(false);
+
+        if (mode == "async" && tasks)
+        {
+            (string Id, DelegatedTask Task) entry = ($"{task.Id}-{_instance}", task);
+            _mcpTasks[entry.Id] = task;
+            return DescribeMcpTask(entry, "task");
+        }
 
         if (mode == "wait")
         {

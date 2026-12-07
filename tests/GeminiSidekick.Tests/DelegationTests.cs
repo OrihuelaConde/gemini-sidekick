@@ -716,6 +716,104 @@ public sealed class DelegationTests
     }
 
     [Fact]
+    public async Task AnswersDiscoveryAndRejectsUnknownVersionsWithoutAHandshake()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", handshake: false);
+        JsonNode discovered = (await mcp.StatelessAsync("server/discover"))["result"]!;
+        Assert.Equal("complete", (string?)discovered["resultType"]);
+        Assert.Equal("2026-07-28", (string?)discovered["supportedVersions"]![0]);
+        Assert.NotNull(discovered["capabilities"]!["extensions"]!["io.modelcontextprotocol/tasks"]);
+        Assert.Equal("gemini-sidekick", (string?)discovered["_meta"]!["io.modelcontextprotocol/serverInfo"]!["name"]);
+
+        JsonNode tools = (await mcp.StatelessAsync("tools/list"))["result"]!;
+        Assert.Equal("complete", (string?)tools["resultType"]);
+        Assert.Equal(4, tools["tools"]!.AsArray().Count);
+
+        JsonNode rejected = (await mcp.StatelessAsync("tools/list", version: "2099-01-01"))["error"]!;
+        Assert.Equal(-32022, (int)rejected["code"]!);
+        Assert.Equal("2099-01-01", (string?)rejected["data"]!["requested"]);
+        Assert.Equal("2026-07-28", (string?)rejected["data"]!["supported"]![0]);
+    }
+
+    [Fact]
+    public async Task RunsADelegationAsAnMcpTaskWhenTheClientSupportsTasks()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", handshake: false);
+        JsonNode created = (await mcp.StatelessAsync("tools/call", new JsonObject
+        {
+            ["name"] = "gemini_delegate",
+            ["arguments"] = new JsonObject { ["task"] = "QUIET[npm test]", ["cwd"] = WorkingDirectory },
+        }))["result"]!;
+        Assert.Equal("task", (string?)created["resultType"]);
+        string taskId = (string)created["taskId"]!;
+        Assert.StartsWith("task-1-", taskId);
+        Assert.Contains((string?)created["status"], new[] { "working", "completed" });
+        Assert.NotNull(created["createdAt"]);
+        Assert.True(created.AsObject().ContainsKey("ttlMs"));
+
+        JsonNode polled;
+        do
+        {
+            await Task.Delay(100);
+            polled = (await mcp.StatelessAsync("tasks/get", new JsonObject { ["taskId"] = taskId }))["result"]!;
+            Assert.Equal("complete", (string?)polled["resultType"]);
+        }
+        while ((string?)polled["status"] == "working");
+
+        Assert.Equal("completed", (string?)polled["status"]);
+        Assert.False((bool)polled["result"]!["isError"]!);
+        Assert.Contains("Task task-1: COMPLETED", (string?)polled["result"]!["content"]![0]!["text"]);
+
+        JsonNode unknown = (await mcp.StatelessAsync("tasks/get", new JsonObject { ["taskId"] = "task-1-00000000" }))["error"]!;
+        Assert.Equal(-32602, (int)unknown["code"]!);
+    }
+
+    [Fact]
+    public async Task CancelsAnMcpTask()
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", handshake: false);
+        JsonNode created = (await mcp.StatelessAsync("tools/call", new JsonObject
+        {
+            ["name"] = "gemini_delegate",
+            ["arguments"] = new JsonObject { ["task"] = "SLEEP", ["cwd"] = WorkingDirectory },
+        }))["result"]!;
+        Assert.Equal("working", (string?)created["status"]);
+        string taskId = (string)created["taskId"]!;
+
+        JsonNode cancel = (await mcp.StatelessAsync("tasks/cancel", new JsonObject { ["taskId"] = taskId }))["result"]!;
+        Assert.Equal("complete", (string?)cancel["resultType"]);
+
+        JsonNode polled;
+        do
+        {
+            await Task.Delay(100);
+            polled = (await mcp.StatelessAsync("tasks/get", new JsonObject { ["taskId"] = taskId }))["result"]!;
+        }
+        while ((string?)polled["status"] == "working");
+
+        Assert.Equal("cancelled", (string?)polled["status"]);
+        Assert.Contains("gemini_task_status", (string?)polled["statusMessage"]);
+    }
+
+    [Theory]
+    [InlineData(true, "wait")]
+    [InlineData(false, null)]
+    [InlineData(false, "async")]
+    public async Task AnswersInPlaceWhenTheCallWaitsOrTheClientHasNoTasks(bool tasks, string? mode)
+    {
+        await using McpHarness mcp = await McpHarness.StartAsync("--protocol 1", handshake: false);
+        var arguments = new JsonObject { ["task"] = "hello", ["cwd"] = WorkingDirectory };
+        if (mode is not null)
+        {
+            arguments["mode"] = mode;
+        }
+
+        JsonNode result = (await mcp.StatelessAsync("tools/call", new JsonObject { ["name"] = "gemini_delegate", ["arguments"] = arguments }, tasks))["result"]!;
+        Assert.Equal("complete", (string?)result["resultType"]);
+        Assert.Contains("Task task-1:", (string?)result["content"]![0]!["text"]);
+    }
+
+    [Fact]
     public void KeepsEverySessionWhenTwoServersSaveAtOnce()
     {
         string state = Directory.CreateTempSubdirectory("gemini-sidekick-state").FullName;

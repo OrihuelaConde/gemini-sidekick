@@ -39,6 +39,11 @@ public sealed class JsonRpcConnection
     private readonly CancellationTokenSource _closed = new();
     private long _nextId;
 
+    private static readonly AsyncLocal<JsonNode?> CurrentId = new();
+
+    /// <summary>Gets the <c>id</c> member of the request that the current handler is serving, or <see langword="null"/> outside a handler.</summary>
+    public static JsonNode? CurrentRequestId => CurrentId.Value;
+
     /// <summary>Initializes a new instance of the <see cref="JsonRpcConnection"/> class.</summary>
     /// <param name="input">The stream that carries messages from the peer.</param>
     /// <param name="output">The stream that carries messages to the peer.</param>
@@ -275,6 +280,7 @@ public sealed class JsonRpcConnection
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {method}");
             }
 
+            CurrentId.Value = id;
             JsonNode? result = await RequestHandler(method, parameters, source.Token).ConfigureAwait(false);
             response["result"] = result ?? new JsonObject();
         }
@@ -284,12 +290,8 @@ public sealed class JsonRpcConnection
         }
         catch (OperationCanceledException)
         {
-            if (_closed.IsCancellationRequested)
-            {
-                return;
-            }
-
-            response["error"] = BuildError(-32800, "Request cancelled", null);
+            // MCP and ACP both say to send nothing more for a request that the peer cancelled.
+            return;
         }
         catch (Exception ex)
         {

@@ -7,6 +7,7 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 ### Added
 
 - A follow-up with the `sessionId` of an earlier task works after a restart of the server or the agent. The server keeps the list of the sessions that it started in `gemini-sidekick-sessions.json`, in a folder of its own outside `~/.gemini`, and resumes them with `session/resume`. It refuses sessions that it didn't start, and continues a resumed session at no more than the default level unless the call gives one. Several servers can share the list.
+- Background delegations. The server speaks MCP protocol revision 2026-07-28 next to the earlier ones, and the [MCP tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview). With a client that runs MCP tasks, such as Claude Code v2.1.304 or later, `gemini_delegate` returns at once, the task runs in the background, and Claude gets the result as a notification, as with a subagent. `mode: "wait"` keeps the call waiting.
 - Sign-in with a Gemini API key (`GEMINI_SIDEKICK_API_KEY`, and the optional API key in the Claude Desktop extension) or with Gemini Enterprise Agent Platform (`GEMINI_SIDEKICK_AUTH_METHOD=agent-platform`). The key reaches `agy` only through its environment. A task with an invalid key fails with a message that says so.
 
 ### Changed
@@ -14,7 +15,8 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - When Gemini stops after a denied operation, the server tells it what was denied and why, and asks it to continue, up to three times in a row. The third time, it asks for the final answer with what Gemini has found. Before, the task failed without output.
 - Each denied operation in the result shows the reason, and a task that still fails says how to continue it with its `sessionId`.
 - The instructions for `read-only` and `accept-edits` list the forms of command that the server accepts, and suggest one recursive command, such as `git grep -n` or `Get-ChildItem -Recurse`, instead of many small ones.
-- The tool descriptions, the server instructions, and the `delegate` and `review` skills tell Claude to run a delegation in the background, as it does with a subagent, unless its next step needs the result: from a background subagent, or with `mode: "async"`. Before, Claude almost always blocked the conversation until Gemini answered.
+- The tool descriptions, the server instructions, and the `delegate` and `review` skills tell Claude to run a delegation in the background, as it does with a subagent, unless its next step needs the result. With a client without MCP tasks, that means a background subagent or `mode: "async"`. Before, Claude almost always blocked the conversation until Gemini answered.
+- The server sends no response to a request that the client cancelled, as MCP asks. Before, it answered with error -32800.
 - A write that Antigravity makes in the system's temporary directory without asking is no longer a violation of the permission level. The agent uses that directory as scratch space.
 - The server recognizes a sign-in error by its message, such as "Authentication required", not by any message that contains "auth" or any error with code -32000.
 - The sign-in error no longer mentions a link: Antigravity opens the browser itself and doesn't report one.

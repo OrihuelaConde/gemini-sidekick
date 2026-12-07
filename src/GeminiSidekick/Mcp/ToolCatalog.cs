@@ -32,11 +32,13 @@ public static class ToolCatalog
                 "contain every detail, path, and constraint it needs, and say what to report back. " +
                 "Treat a delegation like a subagent that you start in the background: a task takes from half a " +
                 "minute to several minutes, and a call that waits blocks the conversation for that long. Unless " +
-                "your very next step needs the result, don't block on it. If you can start background subagents, " +
-                "start one that makes this call and reports the result, so that you are notified when it ends. " +
-                "Otherwise pass mode \"async\", keep working or answer the user, and collect the result with " +
-                "gemini_task_status when you need it. Use the default wait mode only when you can't continue " +
-                "without the result. If a wait times out, the task keeps running and the result is available " +
+                "your very next step needs the result, don't block on it. Where the client runs MCP tasks in the " +
+                "background, as Claude Code does, the call does that by default: it returns at once, the task shows " +
+                "among the background tasks, and the result arrives as a notification, so just omit mode and go on. " +
+                "If the call blocks instead, the client has no MCP tasks: next time, start a background subagent " +
+                "that makes this call and reports the result, or pass mode \"async\", keep working or answer the " +
+                "user, and collect the result with gemini_task_status when you need it. Pass mode \"wait\" only " +
+                "when you can't continue without the result. If a wait times out, the task keeps running and the result is available " +
                 "through gemini_task_status. The first call can take up to a minute while the agent starts.",
                 $$"""
                 {
@@ -74,7 +76,7 @@ public static class ToolCatalog
                     "mode": {
                       "type": "string",
                       "enum": ["wait", "async"],
-                      "description": "async: return immediately with a taskId, so that the conversation and other work continue while Gemini works. Prefer it for anything that isn't a quick question. wait (default): block until Gemini finishes or timeoutSeconds elapses. Use it when the next step needs the result."
+                      "description": "Omit it for the default: a background task whose result arrives as a notification where the client runs MCP tasks, and a call that waits elsewhere. async: return immediately, so that the conversation and other work continue while Gemini works; without MCP tasks, the result comes from gemini_task_status. wait: block until Gemini finishes or timeoutSeconds elapses. Use it only when the next step needs the result."
                     },
                     "timeoutSeconds": {
                       "type": "integer",
