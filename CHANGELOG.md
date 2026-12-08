@@ -43,6 +43,7 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - The server keeps the last 200 tasks. Before, the list grew for as long as the server ran.
 - The server stops `agy` when it receives SIGTERM, SIGINT, or SIGHUP on macOS and Linux.
 - The description of `gemini_delegate` asks Claude to confirm with the user before it raises the permission level.
+- The README is an overview with the installation and the first steps. The reference moved to one page per subject in `docs`.
 
 ### Fixed
 
