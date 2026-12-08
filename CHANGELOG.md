@@ -2,9 +2,7 @@
 
 This file records the notable changes in each release of Gemini Sidekick. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The release workflow publishes each version's section as its release notes.
 
-## [Unreleased]
-
-## [1.0.0] - 2026-12-07
+## [1.0.0] - 2026-12-08
 
 ### Added
 
