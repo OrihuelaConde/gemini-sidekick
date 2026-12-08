@@ -76,7 +76,7 @@ jobs:
           pwsh packaging/mcpb/pack.ps1 -Rid ${{ matrix.rid }} -PublishDir out -OutDir dist
           Get-ChildItem out, dist -File | Select-Object Name, Length | Format-Table -AutoSize
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.rid }}
           path: |
@@ -92,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: bin-*
           path: bin
@@ -103,7 +103,7 @@ jobs:
           packaging/plugin/assemble.sh bin plugin-out
           plugin-out/server/gemini-sidekick --version
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: plugin
           path: plugin-out

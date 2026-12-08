@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "gemini-sidekick",
   "display_name": "Gemini Sidekick",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Delegate tasks from Claude to Google Gemini models. Claude hands a unit of work to the Antigravity agent on your computer, which carries it out with your own Google sign-in and reports back.",
   "author": {
     "name": "José Luis Orihuela Conde",
@@ -31,7 +31,9 @@
       "env": {
         "GEMINI_SIDEKICK_AGY_PATH": "${user_config.agy_path}",
         "GEMINI_SIDEKICK_DEFAULT_PERMISSION": "${user_config.default_permission}",
-        "GEMINI_SIDEKICK_DEFAULT_MODEL": "${user_config.default_model}"
+        "GEMINI_SIDEKICK_DEFAULT_MODEL": "${user_config.default_model}",
+        "GEMINI_SIDEKICK_DEFAULT_THINKING": "${user_config.default_thinking}",
+        "GEMINI_SIDEKICK_API_KEY": "${user_config.api_key}"
       }
     }
   },
@@ -63,9 +65,17 @@
     "default_permission": {
       "type": "string",
       "title": "Default permission level",
-      "description": "What Gemini may do when Claude doesn't say: \"read-only\" (read, search, and fetch web pages), \"accept-edits\" (also change files), or \"full-access\" (also run commands).",
+      "description": "What Gemini may do when Claude doesn't say: \"read-only\" (read and search in the working folder, fetch web pages, and run commands that only read), \"accept-edits\" (also change files in the working folder), or \"full-access\" (also run any command and reach other folders).",
       "required": false,
       "default": "read-only"
+    },
+    "api_key": {
+      "type": "string",
+      "title": "Gemini API key (optional)",
+      "description": "Leave it empty to use your Google sign-in in Antigravity. Enter a key from Google AI Studio to bill the requests to that key's project instead.",
+      "sensitive": true,
+      "required": false,
+      "default": ""
     },
     "default_model": {
       "type": "string",
@@ -73,8 +83,16 @@
       "description": "Leave it empty to use the model selected in Antigravity, or enter a model name such as \"gemini-4-neon-high\".",
       "required": false,
       "default": ""
+    },
+    "default_thinking": {
+      "type": "string",
+      "title": "Default thinking level",
+      "description": "Leave it empty to use the level selected in Antigravity, or enter how much the model reasons by default: \"low\", \"medium\", \"high\", or \"xhigh\".",
+      "required": false,
+      "default": ""
     }
   },
+  "prompts_generated": true,
   "compatibility": {
     "platforms": [
       "win32"

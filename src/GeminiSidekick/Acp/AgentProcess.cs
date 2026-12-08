@@ -88,7 +88,7 @@ public sealed class AgentProcess : IDisposable
                     continue;
                 }
 
-                if (File.Exists(candidate))
+                if (File.Exists(candidate) && IsExecutable(candidate))
                 {
                     return candidate;
                 }
@@ -96,6 +96,24 @@ public sealed class AgentProcess : IDisposable
         }
 
         return null;
+    }
+
+    // A shell skips a file on PATH that it can't execute, so do the same.
+    private static bool IsExecutable(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return true;
+        }
+
+        try
+        {
+            return (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Finds the agent executable on <c>PATH</c> and, failing that, in the private copy that T3 Code keeps.</summary>
@@ -177,14 +195,11 @@ public sealed class AgentProcess : IDisposable
             return null;
         }
 
-        // The agent finds its home directory through the environment, so do the same.
-        string? home = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
-        if (string.IsNullOrEmpty(home))
+        if (DataDirectoryPath(name) is not { } directory)
         {
-            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return null;
         }
 
-        string directory = Path.Combine(home, ".gemini", name);
         string path = Path.Combine(directory, "settings.json");
         try
         {
@@ -205,13 +220,52 @@ public sealed class AgentProcess : IDisposable
 
             settings["toolPermission"] = "strict";
             Directory.CreateDirectory(directory);
-            File.WriteAllText(path, settings.ToJsonString() + Environment.NewLine);
+
+            // Write a whole new file and swap it in, so that another server that starts now never reads half a file.
+            string temporary = $"{path}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(temporary, settings.ToJsonString() + Environment.NewLine);
+                File.Move(temporary, path, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+
             return path;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             return null;
         }
+    }
+
+    /// <summary>Gets the full path of <c>~/.gemini</c>, where the agent keeps its data.</summary>
+    /// <returns>The path, or <see langword="null"/> if the home directory is unknown.</returns>
+    public static string? GeminiHome()
+    {
+        // The agent finds its home directory through the environment, so do the same.
+        string? home = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
+        if (string.IsNullOrEmpty(home))
+        {
+            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        return string.IsNullOrEmpty(home) ? null : Path.Combine(home, ".gemini");
+    }
+
+    /// <summary>Gets the full path of an agent data directory under <c>~/.gemini</c>.</summary>
+    /// <param name="name">The name of the directory.</param>
+    /// <returns>The path, or <see langword="null"/> if the name isn't one that the server can manage.</returns>
+    public static string? DataDirectoryPath(string name)
+    {
+        if (!IsOwnDataDirectoryName(name))
+        {
+            return null;
+        }
+
+        return GeminiHome() is { } home ? Path.Combine(home, name) : null;
     }
 
     /// <summary>Tells whether a name is a plain folder name that Antigravity doesn't use for its own data.</summary>
@@ -238,9 +292,10 @@ public sealed class AgentProcess : IDisposable
     /// <summary>Starts the agent process with redirected standard streams.</summary>
     /// <param name="command">The command name or path of the agent executable.</param>
     /// <param name="arguments">The arguments to pass to the executable.</param>
+    /// <param name="environment">Environment variables to set for the agent only, in addition to the server's own.</param>
     /// <returns>The running process.</returns>
     /// <exception cref="FileNotFoundException">The command isn't found.</exception>
-    public static AgentProcess Start(string command, IReadOnlyList<string> arguments)
+    public static AgentProcess Start(string command, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment = null)
     {
         string path = Locate(command)
             ?? throw new FileNotFoundException($"Could not find '{command}' on PATH. Install the Antigravity CLI (https://antigravity.google/docs/getting-started?tab=cli), or set GEMINI_SIDEKICK_AGY_PATH to the full path of its executable.");
@@ -256,6 +311,13 @@ public sealed class AgentProcess : IDisposable
             StandardErrorEncoding = new System.Text.UTF8Encoding(false),
             StandardInputEncoding = new System.Text.UTF8Encoding(false),
         };
+
+        // The agent and every command that it runs inherit this environment, so the server's own key stays out of it.
+        info.Environment.Remove("GEMINI_SIDEKICK_API_KEY");
+        foreach ((string name, string value) in environment ?? new Dictionary<string, string>())
+        {
+            info.Environment[name] = value;
+        }
 
         string extension = Path.GetExtension(path).ToLowerInvariant();
         bool viaShell = OperatingSystem.IsWindows() && extension is ".cmd" or ".bat";
@@ -274,7 +336,16 @@ public sealed class AgentProcess : IDisposable
             }
         }
 
-        Process process = Process.Start(info) ?? throw new InvalidOperationException($"Could not start '{path}'.");
+        Process process;
+        try
+        {
+            process = Process.Start(info) ?? throw new IOException($"Could not start '{path}'.");
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Could not start '{path}': {ex.Message} Check that the file is the Antigravity CLI and that you can run it, or set GEMINI_SIDEKICK_AGY_PATH to the full path of its executable.");
+        }
+
         var agent = new AgentProcess(process, viaShell, path);
         if (OperatingSystem.IsWindows())
         {
@@ -386,8 +457,10 @@ public sealed class AgentProcess : IDisposable
     {
         try
         {
-            while (await _process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
+            while (await _process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } raw)
             {
+                // The agent can print the API key, for example in a request URL.
+                string line = Secrets.Redact(raw);
                 Stderr.Add(line);
                 Log.Debug($"agent stderr: {line}");
             }

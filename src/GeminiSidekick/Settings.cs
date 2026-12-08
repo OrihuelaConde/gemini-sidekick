@@ -1,3 +1,5 @@
+using GeminiSidekick.Acp;
+
 namespace GeminiSidekick;
 
 /// <summary>Defines how the server answers the agent's permission requests during a task.</summary>
@@ -42,11 +44,52 @@ public sealed class Settings
     /// <summary>Gets the identifier of the ACP authentication method to use when the agent requires sign-in.</summary>
     public string AuthMethod { get; private init; } = "oauth-personal";
 
+    /// <summary>
+    /// Gets the Gemini API key to give the agent, or <see langword="null"/> to let the agent use its own sign-in.
+    /// </summary>
+    /// <remarks>
+    /// The key reaches the agent only through its environment, as <c>GEMINI_API_KEY</c>. The server never writes
+    /// it to a request, a log, or a report.
+    /// </remarks>
+    public string? ApiKey { get; private init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the server signs in to the agent as soon as it starts, with
+    /// <see cref="AuthMethod"/>. That is the case for the methods that need no browser: an API key and
+    /// Gemini Enterprise Agent Platform.
+    /// </summary>
+    public bool SignsInAtStart => AuthMethod is "gemini-api-key" or "agent-platform";
+
+    /// <summary>
+    /// Gets the directory where the server keeps the list of the sessions that it started, so that it can resume
+    /// them after a restart, or <see langword="null"/> to keep them only in memory.
+    /// </summary>
+    public string? StateDirectory { get; private init; }
+
     /// <summary>Gets the permission level for tasks that don't specify one.</summary>
     public PermissionLevel DefaultPermission { get; private init; } = PermissionLevel.ReadOnly;
 
     /// <summary>Gets the model for tasks that don't specify one, or <see langword="null"/> to keep the agent's default.</summary>
     public string? DefaultModel { get; private init; }
+
+    /// <summary>Gets the thinking level for new sessions that don't specify one, or <see langword="null"/> to keep the agent's default.</summary>
+    public string? DefaultThinking { get; private init; }
+
+    /// <summary>
+    /// Gets a value indicating whether a background task asks the user before the server denies an operation
+    /// that the permission level doesn't allow.
+    /// </summary>
+    /// <remarks>
+    /// The question travels as an MCP elicitation of the task. A client that can't show it cancels the task,
+    /// so the setting is off unless the user turns it on for a client that can.
+    /// </remarks>
+    public bool AskUser { get; private init; }
+
+    /// <summary>Gets the time that a task waits for the user's answer before the server denies the operation.</summary>
+    public TimeSpan AskUserWait { get; private init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Gets the time after which the server asks the agent to release a session that no task uses.</summary>
+    public TimeSpan SessionIdle { get; private init; } = TimeSpan.FromMinutes(30);
 
     /// <summary>Gets the time to wait for the agent process to answer <c>initialize</c>.</summary>
     public TimeSpan StartTimeout { get; private init; } = TimeSpan.FromSeconds(120);
@@ -64,24 +107,64 @@ public sealed class Settings
         var defaults = new Settings();
         string? arguments = Read("GEMINI_SIDEKICK_AGY_ARGS");
         string? dataDirectory = Environment.GetEnvironmentVariable("GEMINI_SIDEKICK_AGY_DATA_DIR")?.Trim();
+        string? apiKey = Read("GEMINI_SIDEKICK_API_KEY");
+        Secrets.Register(apiKey);
+
+        // The agent also reads a key that the user set for other tools, so keep that one out of logs and results too.
+        Secrets.Register(Environment.GetEnvironmentVariable("GEMINI_API_KEY"));
+
+        // Custom arguments mean a custom agent setup, so the managed directory is opt-in there.
+        string? managedDirectory = dataDirectory switch
+        {
+            null => arguments is null ? defaults.AgentDataDirectory : null,
+            "" => null,
+            _ when dataDirectory.Equals("none", StringComparison.OrdinalIgnoreCase) || dataDirectory.Equals("off", StringComparison.OrdinalIgnoreCase) => null,
+            _ => dataDirectory,
+        };
         return new Settings
         {
-            // Custom arguments mean a custom agent setup, so the managed directory is opt-in there.
-            AgentDataDirectory = dataDirectory switch
-            {
-                null => arguments is null ? defaults.AgentDataDirectory : null,
-                "" or "none" or "off" => null,
-                _ => dataDirectory,
-            },
+            AgentDataDirectory = managedDirectory,
             AgentCommand = Read("GEMINI_SIDEKICK_AGY_PATH") ?? defaults.AgentCommand,
             AgentArguments = arguments is null ? defaults.AgentArguments : SplitArguments(arguments),
-            AuthMethod = Read("GEMINI_SIDEKICK_AUTH_METHOD") ?? defaults.AuthMethod,
+            ApiKey = apiKey,
+
+            // A key of the server's own means an API-key sign-in, unless another method is set explicitly.
+            AuthMethod = Read("GEMINI_SIDEKICK_AUTH_METHOD") ?? (apiKey is null ? defaults.AuthMethod : "gemini-api-key"),
+            StateDirectory = Read("GEMINI_SIDEKICK_STATE_DIR") is { } state
+                ? (state.Equals("none", StringComparison.OrdinalIgnoreCase) || state.Equals("off", StringComparison.OrdinalIgnoreCase) ? null : state)
+                : DefaultStateDirectory(),
             DefaultPermission = TryParsePermission(Read("GEMINI_SIDEKICK_DEFAULT_PERMISSION"), out PermissionLevel level) ? level : defaults.DefaultPermission,
             DefaultModel = Read("GEMINI_SIDEKICK_DEFAULT_MODEL"),
+            DefaultThinking = Read("GEMINI_SIDEKICK_DEFAULT_THINKING"),
+            AskUser = Read("GEMINI_SIDEKICK_ASK_USER")?.ToLowerInvariant() is "1" or "true" or "on" or "yes",
+            AskUserWait = ReadSeconds("GEMINI_SIDEKICK_ASK_USER_WAIT") ?? defaults.AskUserWait,
+            SessionIdle = ReadSeconds("GEMINI_SIDEKICK_SESSION_IDLE") ?? defaults.SessionIdle,
             StartTimeout = ReadSeconds("GEMINI_SIDEKICK_START_TIMEOUT") ?? defaults.StartTimeout,
             LoginWait = ReadSeconds("GEMINI_SIDEKICK_LOGIN_WAIT") ?? defaults.LoginWait,
             DefaultWait = ReadSeconds("GEMINI_SIDEKICK_DEFAULT_WAIT") ?? defaults.DefaultWait,
         };
+    }
+
+    /// <summary>Finds the default folder for the server's own state, outside the folders that the agent uses.</summary>
+    /// <returns>
+    /// <c>%LOCALAPPDATA%\gemini-sidekick</c> on Windows, <c>~/Library/Application Support/gemini-sidekick</c> on macOS,
+    /// and <c>~/.local/share/gemini-sidekick</c> on Linux.
+    /// </returns>
+    private static string? DefaultStateDirectory()
+    {
+        string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrEmpty(root))
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrEmpty(home))
+            {
+                return null;
+            }
+
+            root = Path.Combine(home, ".local", "share");
+        }
+
+        return Path.Combine(root, "gemini-sidekick");
     }
 
     /// <summary>Parses the wire name of a permission level.</summary>

@@ -39,6 +39,11 @@ public sealed class JsonRpcConnection
     private readonly CancellationTokenSource _closed = new();
     private long _nextId;
 
+    private static readonly AsyncLocal<JsonNode?> CurrentId = new();
+
+    /// <summary>Gets the <c>id</c> member of the request that the current handler is serving, or <see langword="null"/> outside a handler.</summary>
+    public static JsonNode? CurrentRequestId => CurrentId.Value;
+
     /// <summary>Initializes a new instance of the <see cref="JsonRpcConnection"/> class.</summary>
     /// <param name="input">The stream that carries messages from the peer.</param>
     /// <param name="output">The stream that carries messages to the peer.</param>
@@ -239,7 +244,11 @@ public sealed class JsonRpcConnection
             return;
         }
 
-        _ = Task.Run(() => HandleRequestAsync(id.DeepClone(), method, parameters));
+        // Register the request before its handler starts, so that a cancellation that follows it at once finds it.
+        var source = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
+        string key = id.ToJsonString();
+        _incoming[key] = source;
+        _ = Task.Run(() => HandleRequestAsync(id.DeepClone(), key, source, method, parameters));
     }
 
     private void HandleResponse(JsonObject obj, JsonNode? id)
@@ -261,11 +270,9 @@ public sealed class JsonRpcConnection
         }
     }
 
-    private async Task HandleRequestAsync(JsonNode id, string method, JsonNode? parameters)
+    private async Task HandleRequestAsync(JsonNode id, string key, CancellationTokenSource registered, string method, JsonNode? parameters)
     {
-        string key = id.ToJsonString();
-        using var source = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
-        _incoming[key] = source;
+        using CancellationTokenSource source = registered;
 
         var response = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id };
         try
@@ -275,6 +282,7 @@ public sealed class JsonRpcConnection
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {method}");
             }
 
+            CurrentId.Value = id;
             JsonNode? result = await RequestHandler(method, parameters, source.Token).ConfigureAwait(false);
             response["result"] = result ?? new JsonObject();
         }
@@ -282,14 +290,10 @@ public sealed class JsonRpcConnection
         {
             response["error"] = BuildError(ex.Code, ex.Message, ex.ErrorData);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (source.IsCancellationRequested)
         {
-            if (_closed.IsCancellationRequested)
-            {
-                return;
-            }
-
-            response["error"] = BuildError(-32800, "Request cancelled", null);
+            // MCP and ACP both say to send nothing more for a request that the peer cancelled.
+            return;
         }
         catch (Exception ex)
         {
@@ -298,7 +302,7 @@ public sealed class JsonRpcConnection
         }
         finally
         {
-            _incoming.TryRemove(key, out _);
+            _incoming.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, source));
         }
 
         try
@@ -313,7 +317,7 @@ public sealed class JsonRpcConnection
 
     private static JsonObject BuildError(int code, string message, JsonNode? data)
     {
-        var error = new JsonObject { ["code"] = code, ["message"] = message };
+        var error = new JsonObject { ["code"] = code, ["message"] = Secrets.Redact(message) };
         if (data is not null)
         {
             error["data"] = data.DeepClone();
