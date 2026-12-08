@@ -65,18 +65,18 @@ In Claude Code, install the plugin, as described in [Claude Code](#claude-code).
 
 Claude Desktop for Linux is a beta for Ubuntu and Debian. The executables aren't code-signed, so your system may warn you the first time that you run a downloaded file. For that, and for the other ways to install, see [Install Gemini Sidekick](docs/install.md).
 
-[win-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.mcpb
-[win-x64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-x64.zip
-[win-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-arm64.mcpb
-[win-arm64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-win-arm64.zip
-[osx-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-arm64.mcpb
-[osx-arm64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-arm64.tar.gz
-[osx-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-x64.mcpb
-[osx-x64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-osx-x64.tar.gz
-[linux-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-x64.mcpb
-[linux-x64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-x64.tar.gz
-[linux-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-arm64.mcpb
-[linux-arm64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v0.1.0/gemini-sidekick-0.1.0-linux-arm64.tar.gz
+[win-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-win-x64.mcpb
+[win-x64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-win-x64.zip
+[win-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-win-arm64.mcpb
+[win-arm64-zip]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-win-arm64.zip
+[osx-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-osx-arm64.mcpb
+[osx-arm64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-osx-arm64.tar.gz
+[osx-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-osx-x64.mcpb
+[osx-x64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-osx-x64.tar.gz
+[linux-x64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-linux-x64.mcpb
+[linux-x64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-linux-x64.tar.gz
+[linux-arm64-mcpb]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-linux-arm64.mcpb
+[linux-arm64-tgz]: https://github.com/OrihuelaConde/gemini-sidekick/releases/download/v1.0.0/gemini-sidekick-1.0.0-linux-arm64.tar.gz
 
 ### Claude Desktop
 
