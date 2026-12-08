@@ -293,7 +293,7 @@ Gemini Sidekick has been verified with `agy` 1.5.14 on Windows x64. The builds f
 
 ### Claude Desktop on Windows keeps its own `%LOCALAPPDATA%`
 
-Claude Desktop for Windows is a packaged app, and Windows gives the programs that it starts a private copy of `%LOCALAPPDATA%`. What they write there lands in `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Local`, and other programs don't see it. Two things follow:
+Claude Desktop for Windows is a packaged app. Windows redirects the new files and folders that a packaged app and the programs that it starts create in `%LOCALAPPDATA%`: they land in `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Local`, and other programs don't see them. The packaged app still reads what was already in the real folder. Two things follow:
 
 - Install the Antigravity CLI from your own terminal, not from a Claude session. An `agy` that a Claude session installs exists only for Claude Desktop.
 - The server that Claude Desktop starts keeps its list of sessions and its git worktrees in that private folder. A server that another client starts, such as Claude Code in a terminal, has its own list, so a follow-up from one doesn't find a session of the other. `git worktree list` shows the real path of a worktree. To share the folder, set `GEMINI_SIDEKICK_STATE_DIR` to a folder outside `%LOCALAPPDATA%`.
