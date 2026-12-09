@@ -759,6 +759,10 @@ public sealed partial class AcpClient : IAsyncDisposable
         _process = null;
         _login = null;
 
+        // What the agent said about itself belongs to the process that just ended.
+        InitializeResult = null;
+        ProtocolVersion = 0;
+
         connection?.Close();
         if (process is not null)
         {

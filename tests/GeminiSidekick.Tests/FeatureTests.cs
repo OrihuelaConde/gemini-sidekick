@@ -260,6 +260,28 @@ public sealed class FeatureTests
     }
 
     [Fact]
+    public async Task ShowsThePathsOfToolCallsFromTheFolderOfTheTask()
+    {
+        string cwd = NewFolder("titles"), other = NewFolder("far");
+        Directory.CreateDirectory(Path.Combine(cwd, "src"));
+        await using McpHarness mcp = await McpHarness.StartAsync(Modern);
+
+        await mcp.CallAsync("gemini_delegate", Task($"FARREAD[{Path.Combine(cwd, "src", "a.txt")}]", cwd));
+        (string inside, _) = await mcp.CallAsync("gemini_task_status", new JsonObject { ["taskId"] = "task-1", ["part"] = "tools" });
+        Assert.Contains("File src/a.txt", inside);
+        Assert.DoesNotContain("../", inside);
+
+        // A file outside the working directory shows its whole path, in the reason for the denial too.
+        (string outside, _) = await mcp.CallAsync("gemini_delegate", Task($"FARREAD[{Path.Combine(other, "b.txt")}]", cwd));
+        Assert.Contains($"File {Path.Combine(other, "b.txt").Replace('\\', '/')}", outside);
+        Assert.DoesNotContain("../", outside);
+
+        Assert.Equal("Edit docs/x.md now", DelegatedTask.TidyTitle(@"Edit ..\..\repo\docs\x.md now", [@"C:\work\repo\docs\x.md"], @"C:\work\repo"));
+        Assert.Equal("File ../unknown.txt", DelegatedTask.TidyTitle("File ../unknown.txt", ["/work/repo/a.txt"], "/work/repo"));
+        Assert.Equal("git diff a..b", DelegatedTask.TidyTitle("git diff a..b", ["/work/repo/a.txt"], "/work/repo"));
+    }
+
+    [Fact]
     public void KeepsTheSpacesInsideQuotesOfACommand()
     {
         Assert.Equal("git commit -m \"a  b\"", PermissionPolicy.NormalizeCommand("  git   commit -m \"a  b\" "));
@@ -367,6 +389,33 @@ public sealed class FeatureTests
         (string chained, bool chainedError) = await mcp.CallAsync("gemini_delegate", arguments);
         Assert.True(chainedError);
         Assert.Contains("one plain command line", chained);
+    }
+
+    [Fact]
+    public async Task ASessionKeepsItsWorktreeAfterARestart()
+    {
+        string repository = NewFolder("repo"), state = NewFolder("state");
+        Git(repository, "init", "-q");
+        File.WriteAllText(Path.Combine(repository, "readme.txt"), "hello");
+        Git(repository, "add", ".");
+        Git(repository, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-q", "-m", "first");
+        var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_STATE_DIR"] = state };
+
+        string sessionId;
+        await using (McpHarness first = await McpHarness.StartAsync(Modern, environment))
+        {
+            JsonObject arguments = Task("EDIT", repository, "accept-edits");
+            arguments["worktree"] = true;
+            (string text, bool isError) = await first.CallAsync("gemini_delegate", arguments);
+            Assert.False(isError, text);
+            sessionId = System.Text.RegularExpressions.Regex.Match(text, @"Session: (\S+)").Groups[1].Value;
+        }
+
+        await using McpHarness second = await McpHarness.StartAsync(Modern, environment);
+        (string followUp, bool followUpError) = await second.CallAsync("gemini_delegate", new JsonObject { ["task"] = "again", ["sessionId"] = sessionId });
+        Assert.False(followUpError, followUp);
+        Assert.Contains("resumed this session", followUp);
+        Assert.Contains("The worktree ", followUp);
     }
 
     [Fact]

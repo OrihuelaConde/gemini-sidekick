@@ -413,6 +413,15 @@ async Task RunPromptAsync(JsonNode? id, JsonObject parameters)
             Chunk(sessionId, allowed ? "\nThe command ran." : "\nThe command was rejected.");
         }
 
+        // FARREAD[path] reads a file and names it as Antigravity does from another folder: with a run of "../".
+        if (Bracket(text, "FARREAD[") is { } far)
+        {
+            string[] parts = far.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            bool allowed = await AskAsync(sessionId, "call-far", $"File ../../../{string.Join('/', parts.TakeLast(2))}", "read", far);
+            Chunk(sessionId, allowed ? "\nThe file was read." : "\nThe read was rejected.");
+            text = "";
+        }
+
         int readStart = text.IndexOf("READ[", StringComparison.Ordinal);
         if (readStart >= 0)
         {

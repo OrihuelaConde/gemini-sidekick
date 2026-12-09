@@ -334,6 +334,7 @@ public sealed class TaskManager
             Tasks = session.TaskCount,
             AdditionalDirectories = session.AdditionalDirectories,
             ForkedFrom = session.ForkedFrom,
+            Worktree = session.Worktree,
         });
 
         _tasks[task.Id] = task;
@@ -659,6 +660,9 @@ public sealed class TaskManager
             TaskCount = stored.Tasks,
             AdditionalDirectories = directories,
             ForkedFrom = stored.ForkedFrom,
+
+            // The list of sessions is a file on disk, so the worktree counts only where the session works in it.
+            Worktree = stored.Worktree is { } worktree && PermissionPolicy.IsInside(stored.WorkingDirectory, worktree.Path) && Directory.Exists(worktree.Path) ? worktree : null,
         };
         session = _sessions.GetOrAdd(session.Id, session);
         Remember(info);
@@ -880,6 +884,7 @@ public sealed class TaskManager
         string? toolCallId = toolCall.Str("toolCallId") ?? subject.Str("toolCallId");
         ToolCallRecord? known = toolCallId is null ? null : task.FindToolCall(toolCallId);
         string title = request.Str("title") ?? toolCall.Str("title") ?? known?.Title ?? subject.Str("command") ?? "Unnamed operation";
+        title = DelegatedTask.TidyTitle(title, RequestedPaths(toolCall).Concat(known?.Paths ?? []), task.WorkingDirectory);
 
         string kind = subject.Str("type") == "command" ? "execute" : PermissionPolicy.Classify(toolCall, title);
         if (kind == "other" && known is not null)

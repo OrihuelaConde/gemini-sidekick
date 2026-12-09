@@ -24,6 +24,9 @@ public sealed record StoredSession(string Id, string WorkingDirectory, Permissio
 
     /// <summary>Gets the session that this one was forked from, if any.</summary>
     public string? ForkedFrom { get; init; }
+
+    /// <summary>Gets the git worktree that the session works in, if it has one.</summary>
+    public WorktreeInfo? Worktree { get; init; }
 }
 
 /// <summary>Keeps the list of the sessions that the server started, so that a follow-up can resume one after a restart.</summary>
@@ -191,6 +194,9 @@ public sealed class SessionStore
                         Tasks = (int)(node.Num("tasks") ?? 0),
                         AdditionalDirectories = [.. (node.Arr("directories") ?? []).Select(item => item is JsonValue value && value.TryGetValue(out string? text) ? text : null).OfType<string>()],
                         ForkedFrom = node.Str("forkedFrom"),
+                        Worktree = node.Obj("worktree") is { } worktree && worktree.Str("path") is { Length: > 0 } path && worktree.Str("branch") is { Length: > 0 } branch
+                            ? new WorktreeInfo(path, branch, worktree.Str("repository") ?? "", cwd, false)
+                            : null,
                     });
                 }
             }
@@ -292,6 +298,11 @@ public sealed class SessionStore
             if (session.ForkedFrom is not null)
             {
                 node["forkedFrom"] = session.ForkedFrom;
+            }
+
+            if (session.Worktree is { } worktree)
+            {
+                node["worktree"] = new JsonObject { ["path"] = worktree.Path, ["branch"] = worktree.Branch, ["repository"] = worktree.Repository };
             }
 
             list.Add((JsonNode)node);
