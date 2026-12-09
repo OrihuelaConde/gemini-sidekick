@@ -279,6 +279,12 @@ public sealed class FeatureTests
         Assert.Equal("Edit docs/x.md now", DelegatedTask.TidyTitle(@"Edit ..\..\repo\docs\x.md now", [@"C:\work\repo\docs\x.md"], @"C:\work\repo"));
         Assert.Equal("File ../unknown.txt", DelegatedTask.TidyTitle("File ../unknown.txt", ["/work/repo/a.txt"], "/work/repo"));
         Assert.Equal("git diff a..b", DelegatedTask.TidyTitle("git diff a..b", ["/work/repo/a.txt"], "/work/repo"));
+        Assert.Equal("File sub/a b.txt", DelegatedTask.TidyTitle("File /work/repo/sub/a b.txt", ["/work/repo/sub/a b.txt"], "/work/repo"));
+        Assert.Equal("File /work/other/a.txt", DelegatedTask.TidyTitle("File /work/other/a.txt", ["/work/other/a.txt"], "/work/repo"));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Equal("File sub/x.md (done)", DelegatedTask.TidyTitle("File /C:/work/repo/sub/x.md (done)", [@"C:\work\repo\sub\x.md"], @"C:\work\repo"));
+        }
     }
 
     [Theory]

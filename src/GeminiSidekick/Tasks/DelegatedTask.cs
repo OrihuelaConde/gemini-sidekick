@@ -931,6 +931,32 @@ public sealed partial class DelegatedTask
     /// </remarks>
     public static string TidyTitle(string title, IEnumerable<string> paths, string workingDirectory)
     {
+        // A full path of a file in the folder of the task reads better from that folder.
+        string root = NormalizePath(workingDirectory).TrimEnd('/');
+        string flat = title.Replace('\\', '/');
+        foreach (string path in paths.Select(NormalizePath))
+        {
+            if (path.Length <= root.Length + 1 || !Path.IsPathRooted(path) || !PermissionPolicy.IsInside(path, workingDirectory))
+            {
+                continue;
+            }
+
+            int at = flat.IndexOf(path, StringComparison.OrdinalIgnoreCase);
+            if (at < 0)
+            {
+                continue;
+            }
+
+            int from = at > 0 && flat[at - 1] == '/' ? at - 1 : at;
+            int to = at + path.Length;
+            if ((from > 0 && title[from - 1] != ' ') || (to < title.Length && title[to] != ' '))
+            {
+                continue;
+            }
+
+            return title[..from] + path[(root.Length + 1)..] + title[to..];
+        }
+
         int start = title.IndexOf("../", StringComparison.Ordinal);
         int back = title.IndexOf("..\\", StringComparison.Ordinal);
         start = start < 0 || (back >= 0 && back < start) ? back : start;
@@ -952,7 +978,6 @@ public sealed partial class DelegatedTask
             return title;
         }
 
-        string root = NormalizePath(workingDirectory).TrimEnd('/');
         foreach (string path in paths.Select(NormalizePath))
         {
             if (!path.EndsWith("/" + suffix, StringComparison.OrdinalIgnoreCase))
