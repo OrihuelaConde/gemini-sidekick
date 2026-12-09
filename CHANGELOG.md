@@ -2,6 +2,26 @@
 
 This file records the notable changes in each release of Gemini Sidekick. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The release workflow publishes each version's section as its release notes.
 
+## [1.0.1] - 2026-12-09
+
+### Security
+
+- A read-only command could name the root of the disk, as in `ls /`, `grep -rn KEY /`, or `Get-ChildItem \ -Recurse`, and so list and search every folder below the `full-access` level. Version 1.0.0 accepted a lone `/` or `\` anywhere, to allow `sort -t/`. The server now accepts it only as the field separator of `sort`.
+
+### Fixed
+
+- A file whose name holds the name of a tool, such as `Terminal.cs` or `ShellHelper.cs`, made the server take a read or an edit of it for a shell command, and deny it or stop the task. The server classifies a tool call by its kind and its tool, and no longer by a file name in its title.
+- The progress and the list of tool calls of a task showed a path with a run of `../` when the task ran in another folder than the server. They show the path from the working directory of the task.
+- A session that the server resumed lost its git worktree, so its tasks no longer reported the changes there.
+- After a refused follow-up or a fork of a session that the server had just resumed, the next task ran with Antigravity's default model and thinking level instead of the session's.
+- `worktree: true` failed in a repository whose path has a character outside ASCII, such as an accent, on Windows.
+- An error of the agent with code -32601 or -32602 reached the client as a protocol error. It is now the result of the tool, which Claude can read.
+- On Linux, two additional directories whose names differ only in case counted as one.
+- `gemini-sidekick doctor --cwd` with a folder that doesn't exist ended with a stack trace.
+- The server took the command line of a permission request only from the request. It also uses the one that the tool call reported before.
+- The description of `thinking` named the agent's level as the default also with `GEMINI_SIDEKICK_DEFAULT_THINKING` set.
+- The note about the permission level of a resumed session said "after a restart" also for a session that the server had released for lack of use.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

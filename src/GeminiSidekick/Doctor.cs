@@ -42,6 +42,24 @@ public static class Doctor
             }
         }
 
+        if (directory is not null)
+        {
+            try
+            {
+                directory = Path.GetFullPath(directory);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                directory = "";
+            }
+
+            if (!Directory.Exists(directory))
+            {
+                Console.Error.WriteLine("The folder given to --cwd doesn't exist.");
+                return 2;
+            }
+        }
+
         Print($"Gemini Sidekick {Program.Version}");
         Print($"Agent command: {settings.AgentCommand} {string.Join(' ', settings.AgentArguments)}");
 

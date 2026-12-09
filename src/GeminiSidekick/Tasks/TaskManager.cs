@@ -148,7 +148,7 @@ public sealed class TaskManager
 
             // A resumed or forked session starts with the agent's defaults, so select again what the
             // session used, unless the call gives something else.
-            if (resumed)
+            if (resumed || session.SelectAgain)
             {
                 quietModel = model is null;
                 quietThinking = thinking is null;
@@ -278,6 +278,7 @@ public sealed class TaskManager
             }
         }
 
+        session.SelectAgain = false;
         session.Permission = request.Permission ?? session.Permission ?? _settings.DefaultPermission;
         if (request.AllowCommands is { } commands)
         {
@@ -444,6 +445,7 @@ public sealed class TaskManager
             AllowCommands = parent.AllowCommands,
             Worktree = parent.Worktree,
             ForkedFrom = parent.Id,
+            SelectAgain = true,
         };
         _sessions[session.Id] = session;
         notes.Add($"This task runs in a new session that branches from session {parent.Id}. Gemini keeps what it learned there, and session {parent.Id} stays as it was.");
@@ -452,7 +454,10 @@ public sealed class TaskManager
     }
 
     private static bool SameList(IReadOnlyList<string> a, IReadOnlyList<string> b) =>
-        a.Count == b.Count && a.All(item => b.Contains(item, StringComparer.OrdinalIgnoreCase));
+        a.Count == b.Count && a.All(item => b.Contains(item, PathNames));
+
+    // Linux tells folder names apart by case, and Windows and the usual macOS volume don't.
+    private static StringComparer PathNames => OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
     /// <summary>The most directories that a task can add to its working directory.</summary>
     public const int MaxAdditionalDirectories = 8;
@@ -509,7 +514,7 @@ public sealed class TaskManager
                 throw new TaskRequestException($"The additional directory '{directory}' is too broad: it is a drive, the home directory or a folder above it, or Antigravity's own folder. Name the project folder that the task needs.");
             }
 
-            if (!PermissionPolicy.IsInside(directory, workingDirectory) && !result.Contains(directory, StringComparer.OrdinalIgnoreCase))
+            if (!PermissionPolicy.IsInside(directory, workingDirectory) && !result.Contains(directory, PathNames))
             {
                 result.Add(directory);
             }
@@ -648,7 +653,7 @@ public sealed class TaskManager
         PermissionLevel level = stored.Permission <= _settings.DefaultPermission ? stored.Permission : _settings.DefaultPermission;
         if (level != stored.Permission && !permissionGiven)
         {
-            notes.Add($"The session last ran at the '{Settings.PermissionName(stored.Permission)}' level. After a restart it continues at the default '{Settings.PermissionName(level)}' level, unless the call gives a permission.");
+            notes.Add($"The session last ran at the '{Settings.PermissionName(stored.Permission)}' level. A session that the server resumes continues at the default '{Settings.PermissionName(level)}' level, unless the call gives a permission.");
         }
 
         var session = new Session(stored.Id, stored.WorkingDirectory, info)
@@ -663,6 +668,7 @@ public sealed class TaskManager
 
             // The list of sessions is a file on disk, so the worktree counts only where the session works in it.
             Worktree = stored.Worktree is { } worktree && PermissionPolicy.IsInside(stored.WorkingDirectory, worktree.Path) && Directory.Exists(worktree.Path) ? worktree : null,
+            SelectAgain = true,
         };
         session = _sessions.GetOrAdd(session.Id, session);
         Remember(info);
@@ -894,7 +900,8 @@ public sealed class TaskManager
 
         // The agent explores with the shell, so a command that only reads is allowed at every level.
         string? commandLine = toolCall.Obj("rawInput").Str("CommandLine") ?? toolCall.Obj("args").Str("CommandLine")
-            ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command");
+            ?? toolCall.Obj("rawInput").Str("command_line") ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command")
+            ?? known?.CommandLine;
         bool allow = PermissionPolicy.Allows(task.Permission, kind);
         string? reason = null;
         if (!allow && kind == "execute")
@@ -1062,6 +1069,12 @@ public sealed class TaskManager
         public WorktreeInfo? Worktree { get; init; }
 
         public string? ForkedFrom { get; init; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the agent runs the session with its default model and
+        /// thinking level, because the server resumed or forked it and selected nothing since.
+        /// </summary>
+        public bool SelectAgain { get; set; }
 
         public string Id { get; } = id;
 

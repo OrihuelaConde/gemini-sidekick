@@ -17,6 +17,7 @@ public static class ToolCatalog
     {
         string defaultPermission = Settings.PermissionName(settings.DefaultPermission);
         int defaultWait = (int)settings.DefaultWait.TotalSeconds;
+        string defaultThinking = settings.DefaultThinking is { } level ? $"{System.Text.Json.JsonEncodedText.Encode(level)} for a new session, which the user configured" : "the agent's current level";
         string defaultModel = settings.DefaultModel is { } model ? $"{System.Text.Json.JsonEncodedText.Encode(model)}, which the user configured" : "the agent's current model";
 
         return new JsonArray(
@@ -68,7 +69,7 @@ public static class ToolCatalog
                     },
                     "thinking": {
                       "type": "string",
-                      "description": "How much the model reasons before it answers, matched against the levels that the agent offers, such as low, medium, high, or xhigh. Defaults to the agent's current level. Use a higher level for hard problems and a lower one for simple, fast tasks."
+                      "description": "How much the model reasons before it answers, matched against the levels that the agent offers, such as low, medium, high, or xhigh. Defaults to {{defaultThinking}}. Use a higher level for hard problems and a lower one for simple, fast tasks."
                     },
                     "sessionId": {
                       "type": "string",

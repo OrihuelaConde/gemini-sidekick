@@ -409,6 +409,11 @@ public sealed class McpServer
     private async Task<JsonNode?> CallToolAsync(JsonNode? parameters, bool tasks, CancellationToken cancellationToken)
     {
         string name = parameters.Str("name") ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "The tool name is missing.");
+        if (name is not (ToolCatalog.Delegate or ToolCatalog.TaskStatus or ToolCatalog.TaskCancel or ToolCatalog.Status))
+        {
+            throw new JsonRpcException(JsonRpcException.InvalidParams, $"Unknown tool: {name}");
+        }
+
         JsonObject arguments = parameters.Obj("arguments") ?? [];
         JsonNode? progressToken = parameters.Obj("_meta")?["progressToken"];
 
@@ -454,8 +459,9 @@ public sealed class McpServer
             // Tool-level failures go back as results, so the model can read them and react.
             return TextResult(ex.Message, isError: true);
         }
-        catch (JsonRpcException ex) when (ex.Code is not (JsonRpcException.InvalidParams or JsonRpcException.MethodNotFound))
+        catch (JsonRpcException ex)
         {
+            // The name of the tool was checked above, so an error here comes from the agent, whatever its code.
             return TextResult($"The agent returned an error: {ex.Message} (code {ex.Code}).", isError: true);
         }
     }

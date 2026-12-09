@@ -281,6 +281,24 @@ public sealed class FeatureTests
         Assert.Equal("git diff a..b", DelegatedTask.TidyTitle("git diff a..b", ["/work/repo/a.txt"], "/work/repo"));
     }
 
+    [Theory]
+    [InlineData(null, "Edit Terminal.cs", "other")]
+    [InlineData(null, "File src/shell/execute.ps1", "other")]
+    [InlineData("view_file", "File ShellHelper.cs", "read")]
+    [InlineData("write_file", "Write bash.md", "edit")]
+    [InlineData(null, "Run run_command?", "execute")]
+    [InlineData("run_command", "Terminal.cs", "execute")]
+    public void ClassifiesAToolCallByItsToolAndNotByAFileName(string? name, string title, string expected)
+    {
+        var toolCall = new JsonObject { ["title"] = title };
+        if (name is not null)
+        {
+            toolCall["name"] = name;
+        }
+
+        Assert.Equal(expected, PermissionPolicy.Classify(toolCall, title));
+    }
+
     [Fact]
     public void KeepsTheSpacesInsideQuotesOfACommand()
     {
@@ -608,6 +626,28 @@ public sealed class FeatureTests
 
         (string changed, _) = await second.CallAsync("gemini_delegate", new JsonObject { ["task"] = "MODE", ["sessionId"] = "sess-1", ["thinking"] = "xhigh" });
         Assert.Contains("Thinking: xhigh.", changed);
+    }
+
+    [Fact]
+    public async Task SelectsTheModelAgainAfterARefusedFollowUpToAResumedSession()
+    {
+        string state = NewFolder("state"), cwd = NewFolder("refusedresume");
+        var environment = new Dictionary<string, string> { ["GEMINI_SIDEKICK_STATE_DIR"] = state };
+        await using (McpHarness first = await McpHarness.StartAsync(Modern, environment))
+        {
+            JsonObject arguments = Task("MODE", cwd);
+            arguments["thinking"] = "low";
+            Assert.Contains("Thinking: low.", (await first.CallAsync("gemini_delegate", arguments)).Text);
+        }
+
+        // The first follow-up resumes the session and is then refused, so nothing was selected yet.
+        await using McpHarness second = await McpHarness.StartAsync(Modern, environment);
+        var refused = new JsonObject { ["task"] = "MODE", ["sessionId"] = "sess-1", ["files"] = List("missing.txt") };
+        Assert.True((await second.CallAsync("gemini_delegate", refused)).IsError);
+
+        (string next, bool isError) = await second.CallAsync("gemini_delegate", new JsonObject { ["task"] = "MODE", ["sessionId"] = "sess-1" });
+        Assert.False(isError, next);
+        Assert.Contains("Thinking: low.", next);
     }
 
     [Fact]

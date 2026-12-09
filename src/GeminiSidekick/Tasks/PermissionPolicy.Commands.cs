@@ -501,6 +501,16 @@ public static partial class PermissionPolicy
             int separator = option ? token.IndexOfAny(['=', ':']) : -1;
             string main = separator >= 0 ? token[(separator + 1)..] : token;
             List<string> values = separator >= 0 && main is "/" or "\\" ? [] : [.. main.Split(',', StringSplitOptions.RemoveEmptyEntries)];
+            // The field separator of sort can be a slash, as in "sort -t/" or "sort -t /". Anywhere else, a
+            // lone slash is the root of the disk.
+            bool sortSeparator = name == "sort" && !switches
+                && ((token.StartsWith("-t", StringComparison.Ordinal) && token.Length == 3) || (i > 0 && arguments[i - 1].Text == "-t"))
+                && token[^1] is '/' or '\\';
+            if (sortSeparator)
+            {
+                continue;
+            }
+
             if (option && !token.StartsWith("--", StringComparison.Ordinal) && AttachedValue(token, separator) is { } attached)
             {
                 values.Add(attached);
@@ -562,7 +572,7 @@ public static partial class PermissionPolicy
     }
 
     private static CommandVerdict? OutsidePath(string value, bool switches, string workingDirectory) =>
-        value is not ("/" or "\\") && LooksLikeOutsideCandidate(value, switches) && !IsInside(value, workingDirectory) && !IsInsideAdditional(value)
+        LooksLikeOutsideCandidate(value, switches) && !IsInside(value, workingDirectory) && !IsInsideAdditional(value)
             ? CommandVerdict.Rejected($"the path '{value}' is outside the working directory, and only the full-access level reads there", outside: true)
             : null;
 
