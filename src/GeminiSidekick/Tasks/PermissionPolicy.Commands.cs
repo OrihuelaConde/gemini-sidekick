@@ -499,16 +499,19 @@ public static partial class PermissionPolicy
                 return CommandVerdict.Rejected($"the argument '{token}' starts with =, which zsh expands to the path of a program. Quote it, or write a path relative to the working directory", outside: true);
             }
 
-            // findstr also takes a value after a group of switches, as in /rc:text or /sd:folder, and then the
-            // checks below would read the wrong switch.
-            if (name == "findstr" && token.Length >= 4 && token[0] is '/' or '-' && token.IndexOf(':') is > 2 and int colon
-                && token.AsSpan(1, colon - 1).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") < 0)
+            // findstr reads its switches in ways of its own: it takes a value after a group, as in /rc:text, and
+            // skips characters such as - and 0 inside one. Only the plain forms pass: one letter, or one of
+            // the letters that take a value, a colon, and the value.
+            if (name == "findstr" && token.Length >= 2 && token[0] is '/' or '-'
+                && !(token.Length == 2 && char.IsAsciiLetter(token[1]))
+                && !(token.Length >= 3 && token[2] == ':' && char.ToLowerInvariant(token[1]) is 'c' or 'd' or 'f' or 'g' or 'a')
+                && !token.Equals("/offline", StringComparison.OrdinalIgnoreCase) && !token.Equals("/off", StringComparison.OrdinalIgnoreCase))
             {
-                return CommandVerdict.Rejected($"the switch '{token}' joins a value to a group of findstr switches. Write the switches apart, as in /r /c:text");
+                return CommandVerdict.Rejected($"the server doesn't accept the findstr switch '{token}'. Write each switch apart, as in /r /s /c:text. For text that starts with / or -, use /c:text");
             }
 
             // where.exe takes "folder:pattern" and "$env:pattern", which name a folder that the path checks don't see.
-            if (name == "where" && switches && token.IndexOf(':', token.Length >= 2 && char.IsAsciiLetter(token[0]) && token[1] == ':' ? 2 : 0) >= 0)
+            if (name == "where" && windowsDirectory && token.IndexOf(':', token.Length >= 2 && char.IsAsciiLetter(token[0]) && token[1] == ':' ? 2 : 0) >= 0)
             {
                 return CommandVerdict.Rejected($"the argument '{token}' uses the folder:pattern form of where.exe. Use /r with a folder inside the working directory instead", outside: true);
             }
@@ -537,15 +540,17 @@ public static partial class PermissionPolicy
             bool sortSeparator = name == "sort" && !switches && !onlyOperands
                 && (IsSortSeparatorGroup(token) || token is "--field-separator=/" or "--field-separator=\\"
                     || (token is "/" or "\\" && (previous == "--field-separator" || IsSortSeparatorGroup(previous + "/"))));
-            if (sortSeparator || (name == "rg" && !onlyOperands && (token is "--path-separator=/" or "--path-separator=\\" || (token is "/" or "\\" && previous == "--path-separator"))))
+            if (sortSeparator || (name == "rg" && !onlyOperands && token is "--path-separator=/" or "--path-separator=\\"))
             {
                 continue;
             }
 
             // The text that git log, diff, and show search for with -S and -G isn't a path. In other git
             // commands, these letters mean something else.
+            // The text after a lone -S isn't exempt: an option before it can take the -S as its own value, and
+            // then that text is a file.
             if (name is "git log" or "git diff" or "git show" && !onlyOperands
-                && (previous is "-S" or "-G" || token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)))
+                && (token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)))
             {
                 continue;
             }
@@ -554,7 +559,7 @@ public static partial class PermissionPolicy
             bool folderOfSwitch = switches && ((name == "where" && previous.Equals("/r", StringComparison.OrdinalIgnoreCase))
                 || (name == "sort" && previous.Equals("/t", StringComparison.OrdinalIgnoreCase)));
 
-            if (option && !token.StartsWith("--", StringComparison.Ordinal) && AttachedValue(token, separator, cmdlet: !git && name.Contains('-')) is { } attached)
+            if (option && !token.StartsWith("--", StringComparison.Ordinal) && AttachedValue(token, separator, cmdlet: !git && (name.Contains('-') || (windowsDirectory && !exe && CmdletAliases.Contains(name)))) is { } attached)
             {
                 values.Add(attached);
             }
@@ -591,6 +596,12 @@ public static partial class PermissionPolicy
 
         return null;
     }
+
+    // In PowerShell, these names are aliases of cmdlets, unless the line names the program with .exe.
+    private static readonly HashSet<string> CmdletAliases = new(StringComparer.Ordinal)
+    {
+        "gci", "gc", "gi", "sls", "dir", "ls", "cat", "type", "select", "sort", "where", "echo", "pwd", "measure", "group", "ft", "fl", "rvpa", "gm", "gp",
+    };
 
     // A group of short options of sort that ends with -t and a slash as its value, such as -t/ or -nt/.
     private static bool IsSortSeparatorGroup(string token) =>
