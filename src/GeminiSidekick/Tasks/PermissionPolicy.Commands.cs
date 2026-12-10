@@ -216,7 +216,7 @@ public static partial class PermissionPolicy
         }
 
         bool StartsVariable(int index) =>
-            index + 1 < line.Length && (char.IsAsciiLetter(line[index + 1]) || line[index + 1] is '_' or '{');
+            index + 1 < line.Length && (char.IsAsciiLetterOrDigit(line[index + 1]) || line[index + 1] is '_' or '{' or '@' or '*' or '?' or '#' or '!' or '$');
 
         for (int i = 0; i < line.Length; i++)
         {
@@ -470,12 +470,18 @@ public static partial class PermissionPolicy
         }
 
         bool operands = false;
+        bool findstrOperands = false;
         for (int i = 0; i < arguments.Count; i++)
         {
             string token = arguments[i].Text;
             string previous = i > 0 ? arguments[i - 1].Text : "";
             bool onlyOperands = operands;
             operands |= token == "--";
+
+            // findstr reads switches only before its first other argument. After it, "/env" is a file at the
+            // root of the drive.
+            bool findstrSwitch = name == "findstr" && !findstrOperands && token.Length >= 1 && token[0] is '/' or '-';
+            findstrOperands |= name == "findstr" && !findstrSwitch;
             if (arguments[i].Expands)
             {
                 return CommandVerdict.Rejected($"the argument '{token}' uses a variable, which can point outside the working directory. Write the path relative to the working directory instead", outside: true);
@@ -502,7 +508,7 @@ public static partial class PermissionPolicy
             // findstr reads its switches in ways of its own: it takes a value after a group, as in /rc:text,
             // skips characters such as - and 0 inside one, and goes on reading switches after the color of
             // /a:. Only the plain forms pass.
-            if (name == "findstr" && token.Length >= 2 && token[0] is '/' or '-' && !IsPlainFindstrSwitch(token[1..]))
+            if (findstrSwitch && !IsPlainFindstrSwitch(token[1..]))
             {
                 return CommandVerdict.Rejected($"the server doesn't accept the findstr switch '{token}'. Write a switch that takes a value apart, as in /si /c:text. For text that starts with / or -, use /c:text");
             }
@@ -514,7 +520,7 @@ public static partial class PermissionPolicy
             }
 
             // findstr /d:, /g:, and /f: take a folder list or a file, in the same argument.
-            if (name == "findstr" && token.Length >= 3 && token[0] is '/' or '-' && char.ToLowerInvariant(token[1]) is 'd' or 'g' or 'f' && token[2] == ':')
+            if (findstrSwitch && token.Length >= 3 && char.ToLowerInvariant(token[1]) is 'd' or 'g' or 'f' && token[2] == ':')
             {
                 foreach (string value in token[3..].Split([';', ','], StringSplitOptions.RemoveEmptyEntries))
                 {
@@ -544,12 +550,16 @@ public static partial class PermissionPolicy
 
             // The text that git log, diff, and show search for with -S and -G isn't a path. In other git
             // commands, these letters mean something else.
-            // After a lone -S, the text is exempt only when no option before the -S can take it as its own
-            // value, as --line-prefix does. Then the text would be a file.
-            string beforePrevious = i > 1 ? arguments[i - 2].Text : "";
+            // The text after a lone -S is checked as a path, because an option before the -S can take it as
+            // its own value, as --line-prefix does, and then that text is a file. git diff --no-index
+            // compares any two files, also outside a repository.
+            if (name == "git diff" && token.StartsWith("--no-ind", StringComparison.Ordinal))
+            {
+                return CommandVerdict.Rejected("git diff --no-index isn't accepted, because it reads files outside the repository. Read the two files instead", outside: true);
+            }
+
             if (name is "git log" or "git diff" or "git show" && !onlyOperands
-                && (token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)
-                    || (previous is "-S" or "-G" && (!beforePrevious.StartsWith('-') || GitSwitchesWithoutValue.Contains(beforePrevious)))))
+                && (token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)))
             {
                 continue;
             }
@@ -578,7 +588,7 @@ public static partial class PermissionPolicy
                     return CommandVerdict.Rejected($"the argument '{token}' is a PowerShell provider path, which reads outside the working directory. Write a path relative to the working directory instead", outside: true);
                 }
 
-                if (OutsidePath(value, switches && !option && !folderOfSwitch && IsKnownSwitch(name, value), workingDirectory) is { } verdict)
+                if (OutsidePath(value, switches && !option && !folderOfSwitch && (name != "findstr" || findstrSwitch) && IsKnownSwitch(name, value), workingDirectory) is { } verdict)
                 {
                     return verdict;
                 }
@@ -595,13 +605,6 @@ public static partial class PermissionPolicy
 
         return null;
     }
-
-    // Options of git log, diff, and show that take no value, so the argument after them is an option of its own.
-    private static readonly HashSet<string> GitSwitchesWithoutValue = new(StringComparer.Ordinal)
-    {
-        "--oneline", "-p", "--patch", "--stat", "--all", "--name-only", "--name-status", "--pickaxe-regex", "--pickaxe-all", "-i", "--no-merges",
-        "--reverse", "--follow", "--graph", "--decorate", "-w", "--no-color", "--cached", "--staged", "--shortstat", "--numstat", "--summary",
-    };
 
     // One or more switches without a value, such as i or si, or one switch with its value.
     private static bool IsPlainFindstrSwitch(string text)
