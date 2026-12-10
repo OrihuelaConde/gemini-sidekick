@@ -12,6 +12,8 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - On Windows, `findstr /rc:text C:\file` and `where.exe ..:*` read outside the working directory. The server now accepts only the plain forms of the `findstr` switches, as in `/si /c:text`, and refuses the `folder:pattern` form of `where.exe`.
 - `git diff --no-index` compared a file outside the working directory when an option took the `-S` before it as its own value. The server no longer accepts `git diff --no-index`.
 - In PowerShell, a variable that the server didn't recognize, such as `$^` or `$é`, could hide `..` or the name of an option: `Get-Content ".$^./file"` read the folder above, and `git log "--out$^put=file"` wrote a file at the `read-only` level. The server now recognizes the variables of PowerShell and of POSIX shells with any name.
+- In PowerShell, a read-only command line could read a file outside the working directory in three more ways: with text right after a closing quote, as in `Select-String "."C:\file`, which PowerShell reads as another argument; with a path that goes through a pipe or a variable, as in `echo C:\file | Get-Content` or `-OutVariable` and `@name`; and with `--%`, after which PowerShell expands `%NAME%`. The server reads a closing quote as PowerShell does, accepts only commands that filter text after a pipe, and refuses `@name`, `--%`, and the parameters that save a value in a variable.
+- On Linux and macOS, `tree -Lo` wrote a file, `sort --files0-from` read the files that a pipe named, and in some shells a pattern such as `.[.]` matched the folder above.
 
 ### Fixed
 

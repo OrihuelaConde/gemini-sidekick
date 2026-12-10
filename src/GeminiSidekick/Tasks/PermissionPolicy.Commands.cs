@@ -55,11 +55,11 @@ public static partial class PermissionPolicy
 
     // Options that make an otherwise read-only command write a file or start another program.
     private static readonly string[] UnsafeOptions =
-        ["--output", "--pre", "--ext-diff", "--textconv", "--filters", "--open-files-in-pager", "--compress-program", "--hostname-bin", "--compile", "-outfile", "-out"];
+        ["--output", "--pre", "--ext-diff", "--textconv", "--filters", "--open-files-in-pager", "--compress-program", "--hostname-bin", "--compile", "-outfile", "-out", "--files0-from", "-files0-from"];
 
     // GNU tools and git accept any unambiguous prefix of a long option, such as --out for --output. These
     // options are real options of their own, and only look like prefixes of an unsafe one.
-    private static readonly HashSet<string> SafeLongOptions = new(StringComparer.OrdinalIgnoreCase) { "--text" };
+    private static readonly HashSet<string> SafeLongOptions = new(StringComparer.OrdinalIgnoreCase) { "--text", "--files", "--files-with-matches", "--files-without-match" };
 
     // Global git options that change nothing but the output.
     private static readonly HashSet<string> SafeGitOptions = new(StringComparer.Ordinal) { "--no-pager", "-P", "--no-optional-locks" };
@@ -77,7 +77,7 @@ public static partial class PermissionPolicy
         PowerShell,
     }
 
-    private readonly record struct Token(string Text, bool Expands);
+    private readonly record struct Token(string Text, bool Expands, bool Piped = false);
 
     /// <summary>Determines whether a shell command line only reads, so that it is safe at every permission level.</summary>
     /// <param name="commandLine">The command line that the agent wants to run.</param>
@@ -201,14 +201,21 @@ public static partial class PermissionPolicy
         var token = new StringBuilder();
         bool inToken = false;
         bool expands = false;
+        bool piped = false;
+        bool startedQuoted = false;
         char quote = '\0';
         error = null;
 
+        // PowerShell ends an argument that starts with a quote where the quote closes, so "a"b is two
+        // arguments. A POSIX shell reads one.
+        bool EndsArgument() => dialect == Dialect.PowerShell && startedQuoted;
+
         void EndToken()
         {
+            startedQuoted = false;
             if (inToken)
             {
-                commands[^1].Add(new Token(token.ToString(), expands));
+                commands[^1].Add(new Token(token.ToString(), expands, commands[^1].Count == 0 && piped));
                 token.Clear();
                 inToken = false;
                 expands = false;
@@ -219,7 +226,7 @@ public static partial class PermissionPolicy
         // empty. A POSIX shell has $@, $*, $#, $!, $-, and $[. A variable that the check doesn't see can hide
         // ".." or the name of an option, so both shells count in both readings.
         bool StartsVariable(int index) =>
-            index + 1 < line.Length && (char.IsLetterOrDigit(line[index + 1]) || line[index + 1] is '_' or '{' or '(' or '[' or '@' or '*' or '?' or '#' or '!' or '$' or '^' or '-');
+            index + 1 < line.Length && (char.IsLetterOrDigit(line[index + 1]) || line[index + 1] is '_' or '{' or '(' or '[' or '@' or '*' or '?' or '#' or '!' or '$' or '^' or '-' or '=' or '~' or '+');
 
         for (int i = 0; i < line.Length; i++)
         {
@@ -229,6 +236,10 @@ public static partial class PermissionPolicy
                 if (c == '\'')
                 {
                     quote = '\0';
+                    if (EndsArgument())
+                    {
+                        EndToken();
+                    }
                 }
                 else
                 {
@@ -243,6 +254,10 @@ public static partial class PermissionPolicy
                 if (c == '"')
                 {
                     quote = '\0';
+                    if (EndsArgument())
+                    {
+                        EndToken();
+                    }
                 }
                 else if (dialect == Dialect.Posix && c == '\\' && i + 1 < line.Length && line[i + 1] is '"' or '\\' or '$')
                 {
@@ -261,8 +276,12 @@ public static partial class PermissionPolicy
             {
                 case '"' or '\'':
                     quote = c;
+                    startedQuoted |= !inToken;
                     inToken = true;
                     break;
+                case '@' when !inToken:
+                    error = "an argument that starts with @ outside quotes isn't accepted, because PowerShell passes the content of a variable there. Quote the text";
+                    return null;
                 case '\\' when dialect == Dialect.Posix:
                     // A backslash at the end of the line stays a backslash.
                     token.Append(i + 1 < line.Length ? line[++i] : c);
@@ -304,6 +323,7 @@ public static partial class PermissionPolicy
                         return null;
                     }
 
+                    piped = c == '|' && line[i - 1] != '|';
                     commands.Add([]);
                     break;
                 default:
@@ -363,6 +383,27 @@ public static partial class PermissionPolicy
             return CommandVerdict.Rejected($"'{written}' isn't on the list of read-only commands");
         }
 
+        // In PowerShell, a cmdlet that takes paths also takes them from the pipe, where the check can't see
+        // them, as in "echo C:\file | Get-Content". After a pipe, only commands that read the pipe as text pass.
+        if (tokens[0].Piped && !PipeFilters.Contains(name))
+        {
+            return CommandVerdict.Rejected($"'{written}' isn't accepted after a pipe, because it can take the names of files from it. After a pipe, use a command that filters text, such as Select-String, grep, sort, or Select-Object", outside: true);
+        }
+
+        // After --%, PowerShell stops reading quotes and expands %NAME%.
+        if (arguments.Any(argument => argument.Text == "--%"))
+        {
+            return CommandVerdict.Rejected("--% isn't accepted, because PowerShell stops reading quotes after it");
+        }
+
+        // A cmdlet can save its output or its errors in a variable, which another command then reads.
+        // grep -iv and cat -ev have the letters of the aliases -iv and -ev, so only cmdlets count.
+        bool cmdlet = name.Contains('-') || (!exe && workingDirectory is not null && IsWindowsPath(workingDirectory) && CmdletAliases.Contains(name));
+        if (cmdlet && !name.StartsWith("git ", StringComparison.Ordinal) && arguments.Select(argument => argument.Text).FirstOrDefault(IsVariableParameter) is { } saved)
+        {
+            return CommandVerdict.Rejected($"the parameter '{saved}' saves a value in a variable, which the server can't follow");
+        }
+
         // A variable can hold anything: a path, or part of the name of an option that writes a file.
         // The shell of the system of the working directory decides what is a variable.
         if (workingDirectory is not null && tokens.FirstOrDefault(token => token.Expands).Text is { } variable)
@@ -408,7 +449,7 @@ public static partial class PermissionPolicy
                 // In PowerShell, sort is Sort-Object. GNU sort rejects these parameter names, so they are safe in both.
                 "sort" => (!SortObjectParameters.Contains(text) && ShortGroupHas(text, 'o', values: "ktTS"))
                     || text.StartsWith("/o", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/t", StringComparison.OrdinalIgnoreCase),
-                "tree" => ShortGroupHas(text, 'o', values: "LPIHT"),
+                "tree" => ShortGroupHas(text, 'o', values: ""),
 
                 // file -C compiles a magic file and writes the result.
                 "file" => ShortGroupHas(text, 'C', values: "efFmP"),
@@ -642,6 +683,29 @@ public static partial class PermissionPolicy
             || text.AsSpan().IndexOfAnyExcept("belrsvxinmopBELRSVXINMOP") < 0;
     }
 
+    // Commands that read what a pipe gives them as text or as objects to filter, never as the names of files to open.
+    private static readonly HashSet<string> PipeFilters = new(StringComparer.Ordinal)
+    {
+        "select-string", "sls", "findstr", "grep", "rg", "sort", "sort-object", "select-object", "select", "measure-object", "measure",
+        "where-object", "where", "format-table", "ft", "format-list", "fl", "out-string", "head", "tail", "wc",
+    };
+
+    private static readonly string[] VariableParameters = ["outvariable", "errorvariable", "informationvariable", "warningvariable", "pipelinevariable"];
+
+    // -OutVariable and its kind, also shortened, as in -OutV, or by their aliases -ov, -ev, -iv, -wv, and -pv.
+    private static bool IsVariableParameter(string text)
+    {
+        if (text.Length < 3 || text[0] != '-' || text[1] == '-')  // "-ov" has three characters.
+        {
+            return false;
+        }
+
+        int colon = text.IndexOf(':');
+        string parameter = (colon < 0 ? text[1..] : text[1..colon]).ToLowerInvariant();
+        return parameter is "ov" or "ev" or "iv" or "wv" or "pv"
+            || (parameter.Length >= 3 && VariableParameters.Any(variable => variable.StartsWith(parameter, StringComparison.Ordinal)));
+    }
+
     // In PowerShell, these names are aliases of cmdlets, unless the line names the program with .exe.
     private static readonly HashSet<string> CmdletAliases = new(StringComparer.Ordinal)
     {
@@ -698,6 +762,12 @@ public static partial class PermissionPolicy
 
     private static CommandVerdict? OutsidePath(string value, bool switches, string workingDirectory)
     {
+        // In some shells, a pattern such as .* or .[.] matches the folder above.
+        if (value.Replace('\\', '/').Split('/').Any(part => part.StartsWith('.') && part.IndexOfAny(['*', '?', '[']) >= 0))
+        {
+            return CommandVerdict.Rejected($"the pattern '{value}' can match '..', the folder above. Write a pattern that doesn't start with a dot", outside: true);
+        }
+
         // Windows drops the spaces and the dots at the end of a name, so ".. " is the folder above.
         string path = string.Join('/', value.Replace('\\', '/').Split('/').Select(part =>
             part.Length > 2 && part.StartsWith("..", StringComparison.Ordinal) && part.AsSpan().IndexOfAnyExcept('.', ' ', '\t') < 0 ? ".." : part));
