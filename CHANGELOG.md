@@ -10,7 +10,8 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - On Windows, a read-only command could reach the folder above the working directory with `".. "`, because Windows drops the spaces at the end of a name, and another drive with a path such as `-fD:file`. In Git Bash, `a/\.\./\.\.` did the same.
 - On Windows, `where.exe /r /Windows name` searched a folder at the root of the drive, because the server took `/Windows` for a switch. The server now knows the switches of `where.exe`, `sort.exe`, and `tree`, and reads anything else as a path.
 - On Windows, `findstr /rc:text C:\file` and `where.exe ..:*` read outside the working directory. The server now accepts only the plain forms of the `findstr` switches, as in `/si /c:text`, and refuses the `folder:pattern` form of `where.exe`.
-- `git diff --no-index` compared a file outside the working directory when an option took the `-S` before it as its own value. The server no longer accepts `git diff --no-index`, and treats `$1`, `$@`, and `$*` as variables.
+- `git diff --no-index` compared a file outside the working directory when an option took the `-S` before it as its own value. The server no longer accepts `git diff --no-index`.
+- In PowerShell, a variable that the server didn't recognize, such as `$^` or `$é`, could hide `..` or the name of an option: `Get-Content ".$^./file"` read the folder above, and `git log "--out$^put=file"` wrote a file at the `read-only` level. The server now recognizes the variables of PowerShell and of POSIX shells with any name.
 
 ### Fixed
 

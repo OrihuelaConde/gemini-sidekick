@@ -215,8 +215,11 @@ public static partial class PermissionPolicy
             }
         }
 
+        // PowerShell takes any letter or digit in the name of a variable, and has $^, $$, and $?, which can be
+        // empty. A POSIX shell has $@, $*, $#, $!, $-, and $[. A variable that the check doesn't see can hide
+        // ".." or the name of an option, so both shells count in both readings.
         bool StartsVariable(int index) =>
-            index + 1 < line.Length && (char.IsAsciiLetterOrDigit(line[index + 1]) || line[index + 1] is '_' or '{' or '@' or '*' or '?' or '#' or '!' or '$');
+            index + 1 < line.Length && (char.IsLetterOrDigit(line[index + 1]) || line[index + 1] is '_' or '{' or '(' or '[' or '@' or '*' or '?' or '#' or '!' or '$' or '^' or '-');
 
         for (int i = 0; i < line.Length; i++)
         {
@@ -358,6 +361,13 @@ public static partial class PermissionPolicy
         else if (!ReadOnlyCommands.Contains(name))
         {
             return CommandVerdict.Rejected($"'{written}' isn't on the list of read-only commands");
+        }
+
+        // A variable can hold anything: a path, or part of the name of an option that writes a file.
+        // The shell of the system of the working directory decides what is a variable.
+        if (workingDirectory is not null && tokens.FirstOrDefault(token => token.Expands).Text is { } variable)
+        {
+            return CommandVerdict.Rejected($"the argument '{variable}' uses a variable, which can hold a path outside the working directory or an option. Write the text literally, and put a $ that is text in single quotes", outside: true);
         }
 
         if (UnsafeArgument(name, arguments) is { } option)
@@ -550,16 +560,18 @@ public static partial class PermissionPolicy
 
             // The text that git log, diff, and show search for with -S and -G isn't a path. In other git
             // commands, these letters mean something else.
-            // The text after a lone -S is checked as a path, because an option before the -S can take it as
-            // its own value, as --line-prefix does, and then that text is a file. git diff --no-index
-            // compares any two files, also outside a repository.
-            if (name == "git diff" && token.StartsWith("--no-ind", StringComparison.Ordinal))
+            // git diff --no-index compares any two files, also outside a repository.
+            if (name == "git diff" && (token == "--no-index" || token.StartsWith("--no-index=", StringComparison.Ordinal)))
             {
                 return CommandVerdict.Rejected("git diff --no-index isn't accepted, because it reads files outside the repository. Read the two files instead", outside: true);
             }
 
+            // After a lone -S, the text is exempt only when every argument before the -S is an option without
+            // a value. Otherwise an option, such as --line-prefix, can take the -S as its own value, also
+            // behind an empty argument that the shell drops, and then the text is a file.
             if (name is "git log" or "git diff" or "git show" && !onlyOperands
-                && (token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)))
+                && (token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)
+                    || (previous is "-S" or "-G" && arguments.Take(i - 1).All(argument => GitSwitchesWithoutValue.Contains(argument.Text)))))
             {
                 continue;
             }
@@ -605,6 +617,13 @@ public static partial class PermissionPolicy
 
         return null;
     }
+
+    // Options of git log, diff, and show that take no value, so the argument after them is an option of its own.
+    private static readonly HashSet<string> GitSwitchesWithoutValue = new(StringComparer.Ordinal)
+    {
+        "--oneline", "-p", "--patch", "--stat", "--all", "--name-only", "--name-status", "--pickaxe-regex", "--pickaxe-all", "-i", "--no-merges",
+        "--reverse", "--follow", "--graph", "--decorate", "-w", "--no-color", "--cached", "--staged", "--shortstat", "--numstat", "--summary",
+    };
 
     // One or more switches without a value, such as i or si, or one switch with its value.
     private static bool IsPlainFindstrSwitch(string text)
