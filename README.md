@@ -85,7 +85,7 @@ To add Gemini Sidekick to Claude Desktop, install its extension:
 1. Download the extension for your system from the table in [Install](#install).
 2. Open the file. Claude Desktop shows the extension's details.
 3. Click **Install**.
-4. Optional: In the extension's settings, set the path of the `agy` executable, the default permission level, the default model, and a Gemini API key to use instead of the Google sign-in.
+4. Optional: In the extension's settings, set the path of the `agy` executable, the default permission level, the default model and thinking level, and a Gemini API key to use instead of the Google sign-in.
 
 ### Claude Code
 

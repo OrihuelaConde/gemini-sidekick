@@ -1,7 +1,7 @@
 {
   "name": "gemini-sidekick",
   "displayName": "Gemini Sidekick",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Delegate reviews, research, and implementation tasks from Claude to Google Gemini, which runs them as an autonomous agent in the official Antigravity CLI on your computer. Includes the Gemini Sidekick MCP server for Windows, macOS, and Linux, and skills that tell Claude how to brief Gemini. Requires the Antigravity CLI with a completed sign-in or a Gemini API key.",
   "author": {
     "name": "José Luis Orihuela Conde",

@@ -293,7 +293,7 @@ public sealed partial class AcpClient : IAsyncDisposable
     /// <summary>Gets a value indicating whether the agent accepts instructions appended to its system prompt.</summary>
     /// <remarks>Antigravity advertises this extension under <c>_meta.antigravity</c> in its capabilities.</remarks>
     public bool AcceptsInstructions =>
-        InitializeResult.Obj("agentCapabilities").Obj("_meta").Obj("antigravity").Obj("systemPrompt")?["append"] is JsonValue value
+        AgentCapabilities.Obj("_meta").Obj("antigravity").Obj("systemPrompt")?["append"] is JsonValue value
         && value.TryGetValue(out bool supported) && supported;
 
     /// <summary>Sets the reasoning effort of a session through the agent's thinking-level option.</summary>
@@ -758,6 +758,10 @@ public sealed partial class AcpClient : IAsyncDisposable
         _connection = null;
         _process = null;
         _login = null;
+
+        // What the agent said about itself belongs to the process that just ended.
+        InitializeResult = null;
+        ProtocolVersion = 0;
 
         connection?.Close();
         if (process is not null)

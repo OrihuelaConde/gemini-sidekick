@@ -108,9 +108,16 @@ public static class Worktree
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             RedirectStandardInput = true,
+
+            // Git writes paths in UTF-8, also on Windows, where the default would be the console's code page.
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        // Without this setting, git writes a name with an accent as a quoted string of escapes.
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add("core.quotepath=false");
         foreach (string argument in arguments)
         {
             start.ArgumentList.Add(argument);

@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "gemini-sidekick",
   "display_name": "Gemini Sidekick",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Delegate tasks from Claude to Google Gemini models. Claude hands a unit of work to the Antigravity agent on your computer, which carries it out with your own Google sign-in and reports back.",
   "author": {
     "name": "José Luis Orihuela Conde",

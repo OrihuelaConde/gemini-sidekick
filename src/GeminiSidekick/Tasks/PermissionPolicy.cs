@@ -25,7 +25,14 @@ public static partial class PermissionPolicy
             return kind;
         }
 
-        string haystack = string.Join(' ', toolCall.Str("name"), toolCall.Str("title"), title).ToLowerInvariant();
+        // A title can hold the name of a file, such as "Edit Terminal.cs", which says nothing about the
+        // tool. Only the words of a title that aren't a file name or a path count.
+        static string Words(string? text) => string.Join(' ', (text ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(word => word.TrimEnd('.', '?', '!', ':', ','))
+            .Select(word => word.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && word.IndexOfAny(['/', '\\']) < 0 ? word[..^4] : word)
+            .Where(word => word.IndexOfAny(['.', '/', '\\']) < 0));
+
+        string haystack = string.Join(' ', toolCall.Str("name"), Words(toolCall.Str("title")), Words(title)).ToLowerInvariant();
         JsonObject? input = toolCall.Obj("rawInput");
 
         if (ExecuteTools.Any(haystack.Contains) || HasKey(input, "CommandLine", "command_line", "command"))
@@ -170,6 +177,17 @@ public static partial class PermissionPolicy
 
         return segments;
     }
+
+    /// <summary>Determines whether a path names one of git's own files, such as <c>.git/config</c> or a hook.</summary>
+    /// <param name="path">The path that the agent reported.</param>
+    /// <returns><see langword="true"/> if a part of the path is <c>.git</c>.</returns>
+    /// <remarks>
+    /// git runs the programs that its configuration and its hooks name, so a task that can change them can
+    /// run any program with a read-only git command. Windows drops the dots and spaces at the end of a name.
+    /// </remarks>
+    public static bool IsGitInternal(string path) =>
+        path.Replace('\\', '/').Split('/').Any(part => part.TrimEnd('.', ' ').Equals(".git", StringComparison.OrdinalIgnoreCase)
+            || part.StartsWith(".git:", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Determines whether a tool kind changes the user's computer.</summary>
     /// <param name="kind">The ACP tool kind.</param>

@@ -2,6 +2,35 @@
 
 This file records the notable changes in each release of Gemini Sidekick. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The release workflow publishes each version's section as its release notes.
 
+## [1.0.1] - 2026-12-10
+
+### Security
+
+- A read-only command could name the root of the disk, as in `ls /`, `grep -rn KEY /`, or `Get-ChildItem \ -Recurse`, and so list and search every folder below the `full-access` level. Version 1.0.0 accepted a lone `/` or `\` anywhere, to allow `sort -t/`. The server now accepts it only as the field separator of `sort`.
+- On Windows, a read-only command could reach the folder above the working directory with `".. "`, because Windows drops the spaces at the end of a name, and another drive with a path such as `-fD:file`. In Git Bash, `a/\.\./\.\.` did the same.
+- On Windows, `where.exe /r /Windows name` searched a folder at the root of the drive, because the server took `/Windows` for a switch. The server now knows the switches of `where.exe`, `sort.exe`, and `tree`, and reads anything else as a path.
+- On Windows, `findstr /rc:text C:\file` and `where.exe ..:*` read outside the working directory. The server now accepts only the plain forms of the `findstr` switches, as in `/si /c:text`, and refuses the `folder:pattern` form of `where.exe`.
+- `git diff --no-index` compared a file outside the working directory when an option took the `-S` before it as its own value. The server no longer accepts `git diff --no-index`.
+- In PowerShell, a variable that the server didn't recognize, such as `$^` or `$é`, could hide `..` or the name of an option: `Get-Content ".$^./file"` read the folder above, and `git log "--out$^put=file"` wrote a file at the `read-only` level. The server now recognizes the variables of PowerShell and of POSIX shells with any name.
+- In PowerShell, a read-only command line could read a file outside the working directory in three more ways: with text right after a closing quote, as in `Select-String "."C:\file`, which PowerShell reads as another argument; with a path that goes through a pipe or a variable, as in `echo C:\file | Get-Content` or `-OutVariable` and `@name`; and with `--%`, after which PowerShell expands `%NAME%`. The server reads a closing quote as PowerShell does, accepts only commands that filter text after a pipe, and refuses `@name`, `--%`, and the parameters that save a value in a variable.
+- At `accept-edits`, Gemini could change `.git/config` and then run a program of its choice with a read-only command such as `git diff`. The server no longer lets a task below `full-access` change the files in `.git`.
+- In PowerShell, a quoted `"-Pattern"`, a doubled quote, or a comma across a space made the server take a file outside the working directory for the search pattern of `Select-String`. `findstr /f:` read the files that a list named, and `git cat-file --text` ran a text conversion program that the repository configured.
+- On Linux and macOS, `tree -Lo` wrote a file, `sort --files0-from` read the files that a pipe named, and in some shells a pattern such as `.[.]` matched the folder above.
+
+### Fixed
+
+- A file whose name holds the name of a tool, such as `Terminal.cs` or `ShellHelper.cs`, made the server take a read or an edit of it for a shell command, and deny it or stop the task. The server classifies a tool call by its kind and its tool, and no longer by a file name in its title.
+- The progress and the list of tool calls of a task showed a path with a run of `../` when the task ran in another folder than the server. They show the path from the working directory of the task.
+- A session that the server resumed lost its git worktree, so its tasks no longer reported the changes there.
+- After a refused follow-up or a fork of a session that the server had just resumed, the next task ran with Antigravity's default model and thinking level instead of the session's.
+- `worktree: true` failed in a repository whose path has a character outside ASCII, such as an accent, on Windows.
+- An error of the agent with code -32601 or -32602 reached the client as a protocol error. It is now the result of the tool, which Claude can read.
+- On Linux, two additional directories whose names differ only in case counted as one.
+- `gemini-sidekick doctor --cwd` with a folder that doesn't exist ended with a stack trace.
+- The server took the command line of a permission request only from the request. It also uses the one that the tool call reported before.
+- The description of `thinking` named the agent's level as the default also with `GEMINI_SIDEKICK_DEFAULT_THINKING` set.
+- The note about the permission level of a resumed session said "after a restart" also for a session that the server had released for lack of use.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

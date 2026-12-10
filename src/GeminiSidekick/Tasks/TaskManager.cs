@@ -148,7 +148,7 @@ public sealed class TaskManager
 
             // A resumed or forked session starts with the agent's defaults, so select again what the
             // session used, unless the call gives something else.
-            if (resumed)
+            if (resumed || session.SelectAgain)
             {
                 quietModel = model is null;
                 quietThinking = thinking is null;
@@ -278,6 +278,7 @@ public sealed class TaskManager
             }
         }
 
+        session.SelectAgain = false;
         session.Permission = request.Permission ?? session.Permission ?? _settings.DefaultPermission;
         if (request.AllowCommands is { } commands)
         {
@@ -334,6 +335,7 @@ public sealed class TaskManager
             Tasks = session.TaskCount,
             AdditionalDirectories = session.AdditionalDirectories,
             ForkedFrom = session.ForkedFrom,
+            Worktree = session.Worktree,
         });
 
         _tasks[task.Id] = task;
@@ -443,6 +445,7 @@ public sealed class TaskManager
             AllowCommands = parent.AllowCommands,
             Worktree = parent.Worktree,
             ForkedFrom = parent.Id,
+            SelectAgain = true,
         };
         _sessions[session.Id] = session;
         notes.Add($"This task runs in a new session that branches from session {parent.Id}. Gemini keeps what it learned there, and session {parent.Id} stays as it was.");
@@ -451,7 +454,10 @@ public sealed class TaskManager
     }
 
     private static bool SameList(IReadOnlyList<string> a, IReadOnlyList<string> b) =>
-        a.Count == b.Count && a.All(item => b.Contains(item, StringComparer.OrdinalIgnoreCase));
+        a.Count == b.Count && a.All(item => b.Contains(item, PathNames));
+
+    // Linux tells folder names apart by case, and Windows and the usual macOS volume don't.
+    private static StringComparer PathNames => OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
     /// <summary>The most directories that a task can add to its working directory.</summary>
     public const int MaxAdditionalDirectories = 8;
@@ -508,7 +514,7 @@ public sealed class TaskManager
                 throw new TaskRequestException($"The additional directory '{directory}' is too broad: it is a drive, the home directory or a folder above it, or Antigravity's own folder. Name the project folder that the task needs.");
             }
 
-            if (!PermissionPolicy.IsInside(directory, workingDirectory) && !result.Contains(directory, StringComparer.OrdinalIgnoreCase))
+            if (!PermissionPolicy.IsInside(directory, workingDirectory) && !result.Contains(directory, PathNames))
             {
                 result.Add(directory);
             }
@@ -647,7 +653,7 @@ public sealed class TaskManager
         PermissionLevel level = stored.Permission <= _settings.DefaultPermission ? stored.Permission : _settings.DefaultPermission;
         if (level != stored.Permission && !permissionGiven)
         {
-            notes.Add($"The session last ran at the '{Settings.PermissionName(stored.Permission)}' level. After a restart it continues at the default '{Settings.PermissionName(level)}' level, unless the call gives a permission.");
+            notes.Add($"The session last ran at the '{Settings.PermissionName(stored.Permission)}' level. A session that the server resumes continues at the default '{Settings.PermissionName(level)}' level, unless the call gives a permission.");
         }
 
         var session = new Session(stored.Id, stored.WorkingDirectory, info)
@@ -659,6 +665,11 @@ public sealed class TaskManager
             TaskCount = stored.Tasks,
             AdditionalDirectories = directories,
             ForkedFrom = stored.ForkedFrom,
+
+            // The list of sessions is a file on disk, so the worktree counts only where the session works in it.
+            Worktree = stored.Worktree is { } worktree && PermissionPolicy.IsInside(stored.WorkingDirectory, worktree.Path)
+                && PermissionPolicy.IsInside(worktree.Path, Path.Combine(_settings.StateDirectory ?? Path.Combine(Path.GetTempPath(), "gemini-sidekick"), "worktrees")) && Directory.Exists(worktree.Path) ? worktree : null,
+            SelectAgain = true,
         };
         session = _sessions.GetOrAdd(session.Id, session);
         Remember(info);
@@ -879,9 +890,12 @@ public sealed class TaskManager
         JsonObject? toolCall = request.Obj("toolCall") ?? subject.Obj("toolCall");
         string? toolCallId = toolCall.Str("toolCallId") ?? subject.Str("toolCallId");
         ToolCallRecord? known = toolCallId is null ? null : task.FindToolCall(toolCallId);
+        string[] knownPaths = task.PathsOf(known);
         string title = request.Str("title") ?? toolCall.Str("title") ?? known?.Title ?? subject.Str("command") ?? "Unnamed operation";
 
+        // The kind comes from the title as the agent wrote it, before the paths in it are shortened.
         string kind = subject.Str("type") == "command" ? "execute" : PermissionPolicy.Classify(toolCall, title);
+        title = DelegatedTask.TidyTitle(title, RequestedPaths(toolCall).Concat(knownPaths), task.WorkingDirectory);
         if (kind == "other" && known is not null)
         {
             kind = known.Kind;
@@ -889,7 +903,8 @@ public sealed class TaskManager
 
         // The agent explores with the shell, so a command that only reads is allowed at every level.
         string? commandLine = toolCall.Obj("rawInput").Str("CommandLine") ?? toolCall.Obj("args").Str("CommandLine")
-            ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command");
+            ?? toolCall.Obj("rawInput").Str("command_line") ?? toolCall.Obj("rawInput").Str("command") ?? subject.Str("command")
+            ?? known?.CommandLine;
         bool allow = PermissionPolicy.Allows(task.Permission, kind);
         string? reason = null;
         if (!allow && kind == "execute")
@@ -898,7 +913,7 @@ public sealed class TaskManager
             // of the task or a folder below it, and an approved command runs only where the user approved it.
             string? folder = new[] { toolCall.Obj("rawInput"), toolCall.Obj("args") }
                 .Select(input => input.Str("Cwd") ?? input.Str("cwd") ?? input.Str("WorkingDirectory") ?? input.Str("workdir"))
-                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? subject.Str("cwd");
+                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? subject.Str("cwd") ?? known?.Folder;
             bool below = folder is null || PermissionPolicy.IsInside(folder, task.WorkingDirectory);
             bool same = folder is null || (below && PermissionPolicy.IsInside(task.WorkingDirectory, folder));
             CommandVerdict verdict = commandLine is null
@@ -933,7 +948,7 @@ public sealed class TaskManager
         // What the agent reads goes to its provider, so only full-access reads outside the working directory.
         // The agent's own data directory, where it keeps its plans and the user's skills, stays readable.
         if (allow && task.Permission != PermissionLevel.FullAccess && kind is "read" or "search"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !task.CanRead(path)) is { } outside)
+            && RequestedPaths(toolCall).Concat(knownPaths).FirstOrDefault(path => !task.CanRead(path)) is { } outside)
         {
             allow = false;
             reason = $"the path '{outside}' is outside the working directory, and only the full-access level reads there";
@@ -942,16 +957,24 @@ public sealed class TaskManager
 
         // Accept-edits changes files only inside the working directory.
         if (allow && task.Permission == PermissionLevel.AcceptEdits && kind is "edit" or "delete" or "move"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path, write: true)) is { } target)
+            && RequestedPaths(toolCall).Concat(knownPaths).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path, write: true)) is { } target)
         {
             allow = false;
             reason = $"the path '{target}' is outside the working directory, and only the full-access level changes files there";
         }
 
+        // git runs the programs that its configuration and its hooks name.
+        if (allow && task.Permission == PermissionLevel.AcceptEdits && kind is "edit" or "delete" or "move"
+            && RequestedPaths(toolCall).Concat(knownPaths).FirstOrDefault(PermissionPolicy.IsGitInternal) is { } internalFile)
+        {
+            allow = false;
+            reason = $"the path '{internalFile}' is one of git's own files, and only the full-access level changes them";
+        }
+
         // With the user's consent to be asked, a denial becomes a question, and the user decides this one operation.
         if (!allow && task.AsksUser)
         {
-            List<string> targets = [.. RequestedPaths(toolCall).Concat(known?.Paths ?? []).Distinct(StringComparer.OrdinalIgnoreCase).Take(5)];
+            List<string> targets = [.. RequestedPaths(toolCall).Concat(knownPaths).Distinct(StringComparer.OrdinalIgnoreCase).Take(5)];
             string wanted = commandLine is not null
                 ? $"run the command `{commandLine}`"
                 : $"{DescribeRequest(kind)}: {title}{(targets.Count == 0 ? "" : $" ({string.Join(", ", targets)})")}";
@@ -1057,6 +1080,12 @@ public sealed class TaskManager
         public WorktreeInfo? Worktree { get; init; }
 
         public string? ForkedFrom { get; init; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the agent runs the session with its default model and
+        /// thinking level, because the server resumed or forked it and selected nothing since.
+        /// </summary>
+        public bool SelectAgain { get; set; }
 
         public string Id { get; } = id;
 

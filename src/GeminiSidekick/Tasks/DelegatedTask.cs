@@ -42,6 +42,9 @@ public sealed class ToolCallRecord
 
     public List<string> Paths { get; } = [];
 
+    /// <summary>Gets or sets the folder that the agent asked to run the command in, if it named one.</summary>
+    public string? Folder { get; set; }
+
     /// <summary>Gets the file changes that the call reported, as the path, the text before, and the text after.</summary>
     public List<(string Path, string? OldText, string NewText)> Diffs { get; } = [];
 
@@ -359,6 +362,17 @@ public sealed partial class DelegatedTask
         }
     }
 
+    /// <summary>Copies the paths of a tool call, which the updates of the agent can change at any time.</summary>
+    /// <param name="record">A record of this task, or <see langword="null"/>.</param>
+    /// <returns>The paths known so far.</returns>
+    public string[] PathsOf(ToolCallRecord? record)
+    {
+        lock (_gate)
+        {
+            return record is null ? [] : [.. record.Paths];
+        }
+    }
+
     /// <summary>Records the answer to a permission request.</summary>
     /// <param name="toolCallId">The tool call that the request refers to, if any.</param>
     /// <param name="title">The description of the operation.</param>
@@ -668,7 +682,8 @@ public sealed partial class DelegatedTask
 
             if (State != TaskState.Running && _toolOrder.Count > 0)
             {
-                text.AppendLine($"For every tool call{(_diffChars > 0 ? " or the file changes" : "")}, if you need them, call gemini_task_status with taskId \"{Id}\" and part \"tools\"{(_diffChars > 0 ? " or \"diff\"" : "")}.");
+                bool diff = _toolCalls.Values.Any(call => call.Diffs.Count > 0 && !call.Denied && call.Status != "failed");
+                text.AppendLine($"For every tool call{(diff ? " or the file changes" : "")}, if you need them, call gemini_task_status with taskId \"{Id}\" and part \"tools\"{(diff ? " or \"diff\"" : "")}.");
             }
 
             return text.ToString().TrimEnd();
@@ -687,7 +702,7 @@ public sealed partial class DelegatedTask
         {
             lock (_gate)
             {
-                return _diffChars > 0;
+                return _toolCalls.Values.Any(call => call.Diffs.Count > 0 && !call.Denied && call.Status != "failed");
             }
         }
     }
@@ -752,21 +767,22 @@ public sealed partial class DelegatedTask
     /// <returns>The diffs in the order of the changes, or a line that says that there are none.</returns>
     public string Diff()
     {
+        // Comparing large files takes a while, so only the copy of the list is made under the lock.
+        List<(string Path, string? OldText, string NewText)> changes;
         lock (_gate)
         {
-            var text = new StringBuilder();
-            foreach (ToolCallRecord call in _toolOrder.Select(id => _toolCalls[id]).Where(call => !call.Denied && call.Status != "failed"))
-            {
-                foreach ((string path, string? oldText, string newText) in call.Diffs)
-                {
-                    text.Append(TextDiff.Unified(path, oldText, newText));
-                }
-            }
-
-            return text.Length == 0
-                ? "The agent reported the content of no file change in this task. Use git diff in the working directory to see what changed."
-                : text.ToString().TrimEnd();
+            changes = [.. _toolOrder.Select(id => _toolCalls[id]).Where(call => !call.Denied && call.Status != "failed").SelectMany(call => call.Diffs)];
         }
+
+        var text = new StringBuilder();
+        foreach ((string path, string? oldText, string newText) in changes)
+        {
+            text.Append(TextDiff.Unified(path, oldText, newText));
+        }
+
+        return text.Length == 0
+            ? "The agent reported the content of no file change in this task. Use git diff in the working directory to see what changed."
+            : text.ToString().TrimEnd();
     }
 
     private static string FormatElapsed(TimeSpan elapsed) =>
@@ -861,6 +877,13 @@ public sealed partial class DelegatedTask
             record.CommandLine = commandLine;
         }
 
+        if (new[] { update.Obj("rawInput"), update.Obj("args") }
+            .Select(input => input.Str("Cwd") ?? input.Str("cwd") ?? input.Str("WorkingDirectory") ?? input.Str("workdir"))
+            .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) is { } folder)
+        {
+            record.Folder = folder;
+        }
+
         // An edit reports the file before and after. The last report of a call replaces the earlier ones.
         List<(string, string?, string)> diffs = [];
         foreach (JsonNode? item in update.Arr("content") ?? [])
@@ -899,13 +922,15 @@ public sealed partial class DelegatedTask
             }
         }
 
+        record.Title = TidyTitle(record.Title, record.Paths, WorkingDirectory);
+
         // The agent runs some tools without a permission request, for example edits inside the working
         // directory. A change that the level doesn't allow and that the server never approved is a violation.
         // At accept-edits, a change outside the working directory is a violation too.
         if (record.Status == "completed"
             && !record.Approved
             && PermissionPolicy.IsMutation(record.Kind)
-            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => !PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path, write: true) && !IsScratchPath(path))))
+            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => PermissionPolicy.IsGitInternal(path) || (!PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path, write: true) && !IsScratchPath(path)))))
             && !(record.Paths.Count > 0 && record.Paths.All(path => IsAgentPrivatePath(path, write: true) || IsScratchPath(path))))
         {
             record.Violation = true;
@@ -915,6 +940,76 @@ public sealed partial class DelegatedTask
         {
             _activity = record.Title;
         }
+    }
+
+    /// <summary>Rewrites a path in the title of a tool call that climbs out of the agent's own folder.</summary>
+    /// <param name="title">The title that the agent gave the call, such as <c>File ../../repo/a.txt</c>.</param>
+    /// <param name="paths">The paths that the call names.</param>
+    /// <param name="workingDirectory">The working directory of the task.</param>
+    /// <returns>The title with the path relative to the working directory, or in full if it is outside.</returns>
+    /// <remarks>
+    /// The agent writes the path relative to the folder that its process started in, which is the server's
+    /// folder and not the folder of the task, so the title can start with a long run of <c>../</c>.
+    /// </remarks>
+    public static string TidyTitle(string title, IEnumerable<string> paths, string workingDirectory)
+    {
+        // A full path of a file in the folder of the task reads better from that folder.
+        string root = NormalizePath(workingDirectory).TrimEnd('/');
+        string flat = title.Replace('\\', '/');
+        foreach (string path in paths.Select(NormalizePath))
+        {
+            if (path.Length <= root.Length + 1 || !Path.IsPathRooted(path) || !PermissionPolicy.IsInside(path, workingDirectory))
+            {
+                continue;
+            }
+
+            int at = flat.IndexOf(path, StringComparison.OrdinalIgnoreCase);
+            if (at < 0)
+            {
+                continue;
+            }
+
+            int from = at > 0 && flat[at - 1] == '/' ? at - 1 : at;
+            int to = at + path.Length;
+            if ((from > 0 && title[from - 1] != ' ') || (to < title.Length && title[to] != ' '))
+            {
+                continue;
+            }
+
+            return title[..from] + path[(root.Length + 1)..] + title[to..];
+        }
+
+        int start = title.IndexOf("../", StringComparison.Ordinal);
+        int back = title.IndexOf("..\\", StringComparison.Ordinal);
+        start = start < 0 || (back >= 0 && back < start) ? back : start;
+        if (start < 0 || (start > 0 && title[start - 1] != ' '))
+        {
+            return title;
+        }
+
+        // The path can hold spaces, so its end comes from a path that the call names, not from the next space.
+        string rest = flat[start..];
+        int climb = 0;
+        while (rest.AsSpan(climb).StartsWith("../", StringComparison.Ordinal))
+        {
+            climb += 3;
+        }
+
+        foreach (string path in paths.Select(NormalizePath))
+        {
+            for (int slash = path.IndexOf('/'); slash >= 0 && slash + 1 < path.Length; slash = path.IndexOf('/', slash + 1))
+            {
+                string suffix = path[(slash + 1)..];
+                int end = start + climb + suffix.Length;
+                if (rest.AsSpan(climb).StartsWith(suffix, StringComparison.OrdinalIgnoreCase) && (end == title.Length || title[end] == ' '))
+                {
+                    string shown = PermissionPolicy.IsInside(path, workingDirectory) && path.Length > root.Length + 1 ? path[(root.Length + 1)..] : path;
+                    return title[..start] + shown + title[end..];
+                }
+            }
+        }
+
+        return title;
     }
 
     private static string NormalizePath(string path)
@@ -953,6 +1048,7 @@ public sealed partial class DelegatedTask
     /// other folders hold the sign-in of other Google tools, a browser profile, and the user's own
     /// conversations. A path that climbs with <c>..</c> doesn't count, and neither does a change to a
     /// <c>settings.json</c> file, because the agent's settings hold the permission mode that the server relies on.
+    /// Windows opens that file also by a name with a dot or a space at the end, and by a short name with <c>~</c>.
     /// </remarks>
     public static bool IsAgentPrivatePath(string path, bool write, string? geminiHome, string? dataDirectory)
     {
@@ -973,7 +1069,7 @@ public sealed partial class DelegatedTask
         string[] own = dataDirectory is null ? ["antigravity-cli", "antigravity"] : [dataDirectory];
         bool inOwn = own.Contains(rest[0], StringComparer.OrdinalIgnoreCase);
         return write
-            ? inOwn && !rest[^1].Equals("settings.json", StringComparison.OrdinalIgnoreCase)
+            ? inOwn && !rest[^1].StartsWith("settings.json", StringComparison.OrdinalIgnoreCase) && !rest[^1].Contains('~')
             : inOwn || rest[0].Equals("config", StringComparison.OrdinalIgnoreCase);
     }
 

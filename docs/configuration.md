@@ -1,6 +1,6 @@
 # Configure Gemini Sidekick
 
-The server reads its configuration from environment variables. In Claude Desktop, the extension's settings cover the agent path, the default permission level, the default model, and the API key. In Claude Code, set them in your user environment, because the plugin's server inherits the environment of Claude Code.
+The server reads its configuration from environment variables. In Claude Desktop, the extension's settings cover the agent path, the default permission level, the default model, the default thinking level, and the API key. In Claude Code, set them in your user environment, because the plugin's server inherits the environment of Claude Code.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -37,5 +37,7 @@ The Antigravity app and other tools that use the Antigravity CLI share that sign
 By default, Antigravity uses your Google sign-in, and the usage counts against your Antigravity plan. To use a Gemini API key instead, which bills the requests to its Google Cloud project, set `GEMINI_SIDEKICK_API_KEY` to a key from [Google AI Studio](https://aistudio.google.com/apikey). The server passes the key to `agy` through the environment of the agent process, as `GEMINI_API_KEY`, and never writes it to a request, a log, or a result. Your Google sign-in stays as it is for your other Antigravity sessions.
 
 To use Gemini Enterprise Agent Platform, formerly Vertex AI, set `GEMINI_SIDEKICK_AUTH_METHOD` to `agent-platform`, set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, and sign in with `gcloud auth application-default login`.
+
+With an API key, Antigravity can start a session with another model than with your Google sign-in. To choose it, set `GEMINI_SIDEKICK_DEFAULT_MODEL`, or have Claude pass `model`.
 
 Antigravity accepts any API key at sign-in and checks it with the first request. A task with an invalid key fails, and the result says that the service rejected the key.
