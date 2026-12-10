@@ -281,6 +281,7 @@ public sealed class FeatureTests
         Assert.Equal("git diff a..b", DelegatedTask.TidyTitle("git diff a..b", ["/work/repo/a.txt"], "/work/repo"));
         Assert.Equal("File sub/a b.txt", DelegatedTask.TidyTitle("File /work/repo/sub/a b.txt", ["/work/repo/sub/a b.txt"], "/work/repo"));
         Assert.Equal("File /work/other/a.txt", DelegatedTask.TidyTitle("File /work/other/a.txt", ["/work/other/a.txt"], "/work/repo"));
+        Assert.Equal("Edit my docs/x y.md now", DelegatedTask.TidyTitle("Edit ../repo/my docs/x y.md now", ["/work/repo/my docs/x y.md"], "/work/repo"));
         if (OperatingSystem.IsWindows())
         {
             Assert.Equal("File sub/x.md (done)", DelegatedTask.TidyTitle("File /C:/work/repo/sub/x.md (done)", [@"C:\work\repo\sub\x.md"], @"C:\work\repo"));
@@ -294,6 +295,7 @@ public sealed class FeatureTests
     [InlineData("write_file", "Write bash.md", "edit")]
     [InlineData(null, "Run run_command?", "execute")]
     [InlineData("run_command", "Terminal.cs", "execute")]
+    [InlineData(null, "Run powershell.exe", "execute")]
     public void ClassifiesAToolCallByItsToolAndNotByAFileName(string? name, string title, string expected)
     {
         var toolCall = new JsonObject { ["title"] = title };

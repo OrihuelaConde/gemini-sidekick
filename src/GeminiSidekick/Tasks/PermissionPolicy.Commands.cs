@@ -118,6 +118,19 @@ public static partial class PermissionPolicy
     /// </remarks>
     public static CommandVerdict CheckCommand(string? commandLine, string? workingDirectory)
     {
+        try
+        {
+            return CheckCommandLine(commandLine, workingDirectory);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // A line that the check can't read is a line that it can't call safe.
+            return CommandVerdict.Rejected("the server couldn't read the command line. Write it in a plainer form");
+        }
+    }
+
+    private static CommandVerdict CheckCommandLine(string? commandLine, string? workingDirectory)
+    {
         if (string.IsNullOrWhiteSpace(commandLine))
         {
             return CommandVerdict.Rejected("the command line is empty");
@@ -456,9 +469,13 @@ public static partial class PermissionPolicy
             return CommandVerdict.Rejected($"'{name}' can only go to a folder inside the working directory, and '{away}' isn't one. Name the files there with absolute paths instead", outside: true);
         }
 
+        bool operands = false;
         for (int i = 0; i < arguments.Count; i++)
         {
             string token = arguments[i].Text;
+            string previous = i > 0 ? arguments[i - 1].Text : "";
+            bool onlyOperands = operands;
+            operands |= token == "--";
             if (arguments[i].Expands)
             {
                 return CommandVerdict.Rejected($"the argument '{token}' uses a variable, which can point outside the working directory. Write the path relative to the working directory instead", outside: true);
@@ -500,16 +517,26 @@ public static partial class PermissionPolicy
             bool option = token.StartsWith('-');
             int separator = option ? token.IndexOfAny(['=', ':']) : -1;
             string main = separator >= 0 ? token[(separator + 1)..] : token;
-            List<string> values = separator >= 0 && main is "/" or "\\" ? [] : [.. main.Split(',', StringSplitOptions.RemoveEmptyEntries)];
-            // The field separator of sort can be a slash, as in "sort -t/" or "sort -t /". Anywhere else, a
-            // lone slash is the root of the disk.
-            bool sortSeparator = name == "sort" && !switches
-                && ((token.StartsWith("-t", StringComparison.Ordinal) && token.Length == 3) || (i > 0 && arguments[i - 1].Text == "-t"))
-                && token[^1] is '/' or '\\';
-            if (sortSeparator)
+            List<string> values = [.. main.Split(',', StringSplitOptions.RemoveEmptyEntries)];
+            // The field separator of sort can be a slash, as in "sort -t/", "sort -nt/", "sort -t /", or
+            // "sort --field-separator=/". Anywhere else, a lone slash is the root of the disk.
+            bool sortSeparator = name == "sort" && !switches && !onlyOperands
+                && (IsSortSeparatorGroup(token) || token is "--field-separator=/" or "--field-separator=\\"
+                    || (token is "/" or "\\" && (previous == "--field-separator" || IsSortSeparatorGroup(previous + "/"))));
+            if (sortSeparator || (name == "rg" && !onlyOperands && token is "--path-separator=/" or "--path-separator=\\"))
             {
                 continue;
             }
+
+            // The text that git log -S and -G search for isn't a path.
+            if (git && !onlyOperands && previous is "-S" or "-G")
+            {
+                continue;
+            }
+
+            // where.exe /r and sort.exe /t take a folder in the next argument, which can start with a slash.
+            bool folderOfSwitch = switches && ((name == "where" && previous.Equals("/r", StringComparison.OrdinalIgnoreCase))
+                || (name == "sort" && previous.Equals("/t", StringComparison.OrdinalIgnoreCase)));
 
             if (option && !token.StartsWith("--", StringComparison.Ordinal) && AttachedValue(token, separator) is { } attached)
             {
@@ -531,7 +558,7 @@ public static partial class PermissionPolicy
                     return CommandVerdict.Rejected($"the argument '{token}' is a PowerShell provider path, which reads outside the working directory. Write a path relative to the working directory instead", outside: true);
                 }
 
-                if (OutsidePath(value, switches && !option, workingDirectory) is { } verdict)
+                if (OutsidePath(value, switches && !option && !folderOfSwitch && IsKnownSwitch(name, value), workingDirectory) is { } verdict)
                 {
                     return verdict;
                 }
@@ -549,6 +576,30 @@ public static partial class PermissionPolicy
         return null;
     }
 
+    // A group of short options of sort that ends with -t and a slash as its value, such as -t/ or -nt/.
+    private static bool IsSortSeparatorGroup(string token) =>
+        token.Length >= 3 && token[0] == '-' && token[^2] == 't' && token[^1] is '/' or '\\'
+        && token.AsSpan(1, token.Length - 3).IndexOfAnyExcept("bdfghiMmnRrsuVz") < 0;
+
+    // tree, sort.exe, and where.exe have few switches, so anything else that starts with a slash is a path,
+    // such as /Windows. findstr has many, and its patterns are found apart.
+    private static bool IsKnownSwitch(string name, string value)
+    {
+        if (name == "findstr" || value.Length < 2)
+        {
+            return true;
+        }
+
+        string text = value[1..].ToLowerInvariant();
+        return name switch
+        {
+            "where" => text is "r" or "q" or "f" or "t" or "?",
+            "tree" => text is "f" or "a" or "?",
+            "sort" => text is "r" or "l" or "m" or "rec" or "t" or "o" or "?" || text.StartsWith('+'),
+            _ => true,
+        };
+    }
+
     /// <summary>Finds a path attached to a short option, such as <c>/etc/passwd</c> in <c>-f/etc/passwd</c>.</summary>
     private static string? AttachedValue(string token, int separator)
     {
@@ -562,8 +613,9 @@ public static partial class PermissionPolicy
         }
 
         // A drive letter right before the separator, as in -fC:\file.
+        // After one option letter, as in -fD:file, the path can also be relative to the folder of that drive.
         if (separator >= 3 && token[separator] == ':' && char.IsAsciiLetter(token[separator - 1])
-            && (separator + 1 == token.Length || token[separator + 1] is '/' or '\\'))
+            && (separator == 3 || separator + 1 == token.Length || token[separator + 1] is '/' or '\\'))
         {
             return token[(separator - 1)..];
         }
@@ -571,10 +623,28 @@ public static partial class PermissionPolicy
         return null;
     }
 
-    private static CommandVerdict? OutsidePath(string value, bool switches, string workingDirectory) =>
-        LooksLikeOutsideCandidate(value, switches) && !IsInside(value, workingDirectory) && !IsInsideAdditional(value)
+    private static CommandVerdict? OutsidePath(string value, bool switches, string workingDirectory)
+    {
+        // Windows drops the spaces and the dots at the end of a name, so ".. " is the folder above.
+        string path = string.Join('/', value.Replace('\\', '/').Split('/').Select(part =>
+            part.Length > 2 && part.StartsWith("..", StringComparison.Ordinal) && part.AsSpan().IndexOfAnyExcept('.', ' ', '\t') < 0 ? ".." : part));
+        bool changed = !string.Equals(path, value.Replace('\\', '/'), StringComparison.Ordinal);
+        bool outside = LooksLikeOutsideCandidate(changed ? path : value, switches && !changed) && !IsInside(changed ? path : value, workingDirectory) && !IsInsideAdditional(value);
+
+        // A POSIX shell on Windows, such as Git Bash, reads "\." as ".", so "a/\.\./\.\." climbs too.
+        if (!outside && value.Contains('\\'))
+        {
+            string unescaped = value.Replace("\\", "");
+            outside = unescaped.Split('/').Contains("..") && !IsInside(unescaped, workingDirectory);
+        }
+
+        // A path on a drive without a folder, such as D:file, starts from the current folder of that drive.
+        outside |= value.Length >= 2 && char.IsAsciiLetter(value[0]) && value[1] == ':' && (value.Length == 2 || value[2] is not ('/' or '\\')) && IsWindowsPath(workingDirectory);
+
+        return outside
             ? CommandVerdict.Rejected($"the path '{value}' is outside the working directory, and only the full-access level reads there", outside: true)
             : null;
+    }
 
     // The directories that the task can read besides its working directory, for the check that runs on this thread.
     [ThreadStatic]

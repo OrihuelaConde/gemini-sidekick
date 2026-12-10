@@ -2,11 +2,13 @@
 
 This file records the notable changes in each release of Gemini Sidekick. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The release workflow publishes each version's section as its release notes.
 
-## [1.0.1] - 2026-12-09
+## [1.0.1] - 2026-12-10
 
 ### Security
 
 - A read-only command could name the root of the disk, as in `ls /`, `grep -rn KEY /`, or `Get-ChildItem \ -Recurse`, and so list and search every folder below the `full-access` level. Version 1.0.0 accepted a lone `/` or `\` anywhere, to allow `sort -t/`. The server now accepts it only as the field separator of `sort`.
+- On Windows, a read-only command could reach the folder above the working directory with `".. "`, because Windows drops the spaces at the end of a name, and another drive with a path such as `-fD:file`. In Git Bash, `a/\.\./\.\.` did the same.
+- On Windows, `where.exe /r /Windows name` searched a folder at the root of the drive, because the server took `/Windows` for a switch. The server now knows the switches of `where.exe`, `sort.exe`, and `tree`, and reads anything else as a path.
 
 ### Fixed
 

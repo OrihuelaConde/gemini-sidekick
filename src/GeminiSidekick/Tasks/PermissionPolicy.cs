@@ -28,7 +28,9 @@ public static partial class PermissionPolicy
         // A title can hold the name of a file, such as "Edit Terminal.cs", which says nothing about the
         // tool. Only the words of a title that aren't a file name or a path count.
         static string Words(string? text) => string.Join(' ', (text ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Where(word => word.TrimEnd('.', '?', '!', ':', ',').IndexOfAny(['.', '/', '\\']) < 0));
+            .Select(word => word.TrimEnd('.', '?', '!', ':', ','))
+            .Select(word => word.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && word.IndexOfAny(['/', '\\']) < 0 ? word[..^4] : word)
+            .Where(word => word.IndexOfAny(['.', '/', '\\']) < 0));
 
         string haystack = string.Join(' ', toolCall.Str("name"), Words(toolCall.Str("title")), Words(title)).ToLowerInvariant();
         JsonObject? input = toolCall.Obj("rawInput");

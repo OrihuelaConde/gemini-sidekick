@@ -42,6 +42,9 @@ public sealed class ToolCallRecord
 
     public List<string> Paths { get; } = [];
 
+    /// <summary>Gets or sets the folder that the agent asked to run the command in, if it named one.</summary>
+    public string? Folder { get; set; }
+
     /// <summary>Gets the file changes that the call reported, as the path, the text before, and the text after.</summary>
     public List<(string Path, string? OldText, string NewText)> Diffs { get; } = [];
 
@@ -359,6 +362,17 @@ public sealed partial class DelegatedTask
         }
     }
 
+    /// <summary>Copies the paths of a tool call, which the updates of the agent can change at any time.</summary>
+    /// <param name="record">A record of this task, or <see langword="null"/>.</param>
+    /// <returns>The paths known so far.</returns>
+    public string[] PathsOf(ToolCallRecord? record)
+    {
+        lock (_gate)
+        {
+            return record is null ? [] : [.. record.Paths];
+        }
+    }
+
     /// <summary>Records the answer to a permission request.</summary>
     /// <param name="toolCallId">The tool call that the request refers to, if any.</param>
     /// <param name="title">The description of the operation.</param>
@@ -668,7 +682,8 @@ public sealed partial class DelegatedTask
 
             if (State != TaskState.Running && _toolOrder.Count > 0)
             {
-                text.AppendLine($"For every tool call{(_diffChars > 0 ? " or the file changes" : "")}, if you need them, call gemini_task_status with taskId \"{Id}\" and part \"tools\"{(_diffChars > 0 ? " or \"diff\"" : "")}.");
+                bool diff = _toolCalls.Values.Any(call => call.Diffs.Count > 0 && !call.Denied && call.Status != "failed");
+                text.AppendLine($"For every tool call{(diff ? " or the file changes" : "")}, if you need them, call gemini_task_status with taskId \"{Id}\" and part \"tools\"{(diff ? " or \"diff\"" : "")}.");
             }
 
             return text.ToString().TrimEnd();
@@ -862,6 +877,13 @@ public sealed partial class DelegatedTask
             record.CommandLine = commandLine;
         }
 
+        if (new[] { update.Obj("rawInput"), update.Obj("args") }
+            .Select(input => input.Str("Cwd") ?? input.Str("cwd") ?? input.Str("WorkingDirectory") ?? input.Str("workdir"))
+            .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) is { } folder)
+        {
+            record.Folder = folder;
+        }
+
         // An edit reports the file before and after. The last report of a call replaces the earlier ones.
         List<(string, string?, string)> diffs = [];
         foreach (JsonNode? item in update.Arr("content") ?? [])
@@ -965,28 +987,26 @@ public sealed partial class DelegatedTask
             return title;
         }
 
-        int end = title.IndexOf(' ', start);
-        string written = (end < 0 ? title[start..] : title[start..end]).Replace('\\', '/');
-        string suffix = written;
-        while (suffix.StartsWith("../", StringComparison.Ordinal))
+        // The path can hold spaces, so its end comes from a path that the call names, not from the next space.
+        string rest = flat[start..];
+        int climb = 0;
+        while (rest.AsSpan(climb).StartsWith("../", StringComparison.Ordinal))
         {
-            suffix = suffix[3..];
-        }
-
-        if (suffix.Length == 0)
-        {
-            return title;
+            climb += 3;
         }
 
         foreach (string path in paths.Select(NormalizePath))
         {
-            if (!path.EndsWith("/" + suffix, StringComparison.OrdinalIgnoreCase))
+            for (int slash = path.IndexOf('/'); slash >= 0 && slash + 1 < path.Length; slash = path.IndexOf('/', slash + 1))
             {
-                continue;
+                string suffix = path[(slash + 1)..];
+                int end = start + climb + suffix.Length;
+                if (rest.AsSpan(climb).StartsWith(suffix, StringComparison.OrdinalIgnoreCase) && (end == title.Length || title[end] == ' '))
+                {
+                    string shown = PermissionPolicy.IsInside(path, workingDirectory) && path.Length > root.Length + 1 ? path[(root.Length + 1)..] : path;
+                    return title[..start] + shown + title[end..];
+                }
             }
-
-            string shown = PermissionPolicy.IsInside(path, workingDirectory) && path.Length > root.Length + 1 ? path[(root.Length + 1)..] : path;
-            return title[..start] + shown + (end < 0 ? "" : title[end..]);
         }
 
         return title;

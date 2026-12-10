@@ -667,7 +667,8 @@ public sealed class TaskManager
             ForkedFrom = stored.ForkedFrom,
 
             // The list of sessions is a file on disk, so the worktree counts only where the session works in it.
-            Worktree = stored.Worktree is { } worktree && PermissionPolicy.IsInside(stored.WorkingDirectory, worktree.Path) && Directory.Exists(worktree.Path) ? worktree : null,
+            Worktree = stored.Worktree is { } worktree && PermissionPolicy.IsInside(stored.WorkingDirectory, worktree.Path)
+                && PermissionPolicy.IsInside(worktree.Path, Path.Combine(_settings.StateDirectory ?? Path.Combine(Path.GetTempPath(), "gemini-sidekick"), "worktrees")) && Directory.Exists(worktree.Path) ? worktree : null,
             SelectAgain = true,
         };
         session = _sessions.GetOrAdd(session.Id, session);
@@ -889,10 +890,12 @@ public sealed class TaskManager
         JsonObject? toolCall = request.Obj("toolCall") ?? subject.Obj("toolCall");
         string? toolCallId = toolCall.Str("toolCallId") ?? subject.Str("toolCallId");
         ToolCallRecord? known = toolCallId is null ? null : task.FindToolCall(toolCallId);
+        string[] knownPaths = task.PathsOf(known);
         string title = request.Str("title") ?? toolCall.Str("title") ?? known?.Title ?? subject.Str("command") ?? "Unnamed operation";
-        title = DelegatedTask.TidyTitle(title, RequestedPaths(toolCall).Concat(known?.Paths ?? []), task.WorkingDirectory);
 
+        // The kind comes from the title as the agent wrote it, before the paths in it are shortened.
         string kind = subject.Str("type") == "command" ? "execute" : PermissionPolicy.Classify(toolCall, title);
+        title = DelegatedTask.TidyTitle(title, RequestedPaths(toolCall).Concat(knownPaths), task.WorkingDirectory);
         if (kind == "other" && known is not null)
         {
             kind = known.Kind;
@@ -910,7 +913,7 @@ public sealed class TaskManager
             // of the task or a folder below it, and an approved command runs only where the user approved it.
             string? folder = new[] { toolCall.Obj("rawInput"), toolCall.Obj("args") }
                 .Select(input => input.Str("Cwd") ?? input.Str("cwd") ?? input.Str("WorkingDirectory") ?? input.Str("workdir"))
-                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? subject.Str("cwd");
+                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? subject.Str("cwd") ?? known?.Folder;
             bool below = folder is null || PermissionPolicy.IsInside(folder, task.WorkingDirectory);
             bool same = folder is null || (below && PermissionPolicy.IsInside(task.WorkingDirectory, folder));
             CommandVerdict verdict = commandLine is null
@@ -945,7 +948,7 @@ public sealed class TaskManager
         // What the agent reads goes to its provider, so only full-access reads outside the working directory.
         // The agent's own data directory, where it keeps its plans and the user's skills, stays readable.
         if (allow && task.Permission != PermissionLevel.FullAccess && kind is "read" or "search"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !task.CanRead(path)) is { } outside)
+            && RequestedPaths(toolCall).Concat(knownPaths).FirstOrDefault(path => !task.CanRead(path)) is { } outside)
         {
             allow = false;
             reason = $"the path '{outside}' is outside the working directory, and only the full-access level reads there";
@@ -954,7 +957,7 @@ public sealed class TaskManager
 
         // Accept-edits changes files only inside the working directory.
         if (allow && task.Permission == PermissionLevel.AcceptEdits && kind is "edit" or "delete" or "move"
-            && RequestedPaths(toolCall).Concat(known?.Paths ?? []).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path, write: true)) is { } target)
+            && RequestedPaths(toolCall).Concat(knownPaths).FirstOrDefault(path => !PermissionPolicy.IsInside(path, task.WorkingDirectory) && !DelegatedTask.IsAgentPrivatePath(path, write: true)) is { } target)
         {
             allow = false;
             reason = $"the path '{target}' is outside the working directory, and only the full-access level changes files there";
@@ -963,7 +966,7 @@ public sealed class TaskManager
         // With the user's consent to be asked, a denial becomes a question, and the user decides this one operation.
         if (!allow && task.AsksUser)
         {
-            List<string> targets = [.. RequestedPaths(toolCall).Concat(known?.Paths ?? []).Distinct(StringComparer.OrdinalIgnoreCase).Take(5)];
+            List<string> targets = [.. RequestedPaths(toolCall).Concat(knownPaths).Distinct(StringComparer.OrdinalIgnoreCase).Take(5)];
             string wanted = commandLine is not null
                 ? $"run the command `{commandLine}`"
                 : $"{DescribeRequest(kind)}: {title}{(targets.Count == 0 ? "" : $" ({string.Join(", ", targets)})")}";
