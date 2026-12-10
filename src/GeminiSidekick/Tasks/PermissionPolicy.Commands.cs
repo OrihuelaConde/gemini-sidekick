@@ -59,7 +59,14 @@ public static partial class PermissionPolicy
 
     // GNU tools and git accept any unambiguous prefix of a long option, such as --out for --output. These
     // options are real options of their own, and only look like prefixes of an unsafe one.
-    private static readonly HashSet<string> SafeLongOptions = new(StringComparer.OrdinalIgnoreCase) { "--text", "--files", "--files-with-matches", "--files-without-match" };
+    private static bool IsSafeLongOption(string name, string option) => option.ToLowerInvariant() switch
+    {
+        // git cat-file has no --text, and takes it for --textconv, which runs a program.
+        "--text" => name != "git cat-file",
+        "--files" => name == "rg",
+        "--file" => name is "grep" or "rg" or "git grep",
+        _ => false,
+    };
 
     // Global git options that change nothing but the output.
     private static readonly HashSet<string> SafeGitOptions = new(StringComparer.Ordinal) { "--no-pager", "-P", "--no-optional-locks" };
@@ -77,7 +84,7 @@ public static partial class PermissionPolicy
         PowerShell,
     }
 
-    private readonly record struct Token(string Text, bool Expands, bool Piped = false);
+    private readonly record struct Token(string Text, bool Expands, bool Piped = false, bool Quoted = false);
 
     /// <summary>Determines whether a shell command line only reads, so that it is safe at every permission level.</summary>
     /// <param name="commandLine">The command line that the agent wants to run.</param>
@@ -208,18 +215,23 @@ public static partial class PermissionPolicy
 
         // PowerShell ends an argument that starts with a quote where the quote closes, so "a"b is two
         // arguments. A POSIX shell reads one.
-        bool EndsArgument() => dialect == Dialect.PowerShell && startedQuoted;
+        // A comma goes on with the list, as in "a","b".
+        bool EndsArgument(int index) => dialect == Dialect.PowerShell && startedQuoted && !(index + 1 < line.Length && line[index + 1] == ',');
+
+        // In PowerShell, a doubled quote inside quotes of the same kind is one quote of text.
+        bool DoubledQuote(int index) => dialect == Dialect.PowerShell && index + 1 < line.Length && line[index + 1] == line[index];
 
         void EndToken()
         {
-            startedQuoted = false;
             if (inToken)
             {
-                commands[^1].Add(new Token(token.ToString(), expands, commands[^1].Count == 0 && piped));
+                commands[^1].Add(new Token(token.ToString(), expands, commands[^1].Count == 0 && piped, startedQuoted));
                 token.Clear();
                 inToken = false;
                 expands = false;
             }
+
+            startedQuoted = false;
         }
 
         // PowerShell takes any letter or digit in the name of a variable, and has $^, $$, and $?, which can be
@@ -233,10 +245,14 @@ public static partial class PermissionPolicy
             char c = line[i];
             if (quote == '\'')
             {
-                if (c == '\'')
+                if (c == '\'' && DoubledQuote(i))
+                {
+                    token.Append(line[++i]);
+                }
+                else if (c == '\'')
                 {
                     quote = '\0';
-                    if (EndsArgument())
+                    if (EndsArgument(i))
                     {
                         EndToken();
                     }
@@ -251,10 +267,14 @@ public static partial class PermissionPolicy
 
             if (quote == '"')
             {
-                if (c == '"')
+                if (c == '"' && DoubledQuote(i))
+                {
+                    token.Append(line[++i]);
+                }
+                else if (c == '"')
                 {
                     quote = '\0';
-                    if (EndsArgument())
+                    if (EndsArgument(i))
                     {
                         EndToken();
                     }
@@ -279,7 +299,7 @@ public static partial class PermissionPolicy
                     startedQuoted |= !inToken;
                     inToken = true;
                     break;
-                case '@' when !inToken:
+                case '@' when !inToken && i + 1 < line.Length && (char.IsLetter(line[i + 1]) || line[i + 1] is '_' or '{' or '(' or '?' or '$' or '^'):
                     error = "an argument that starts with @ outside quotes isn't accepted, because PowerShell passes the content of a variable there. Quote the text";
                     return null;
                 case '\\' when dialect == Dialect.Posix:
@@ -391,7 +411,7 @@ public static partial class PermissionPolicy
         }
 
         // After --%, PowerShell stops reading quotes and expands %NAME%.
-        if (arguments.Any(argument => argument.Text == "--%"))
+        if (arguments.Any(argument => argument.Text == "--%" && !argument.Quoted))
         {
             return CommandVerdict.Rejected("--% isn't accepted, because PowerShell stops reading quotes after it");
         }
@@ -399,7 +419,7 @@ public static partial class PermissionPolicy
         // A cmdlet can save its output or its errors in a variable, which another command then reads.
         // grep -iv and cat -ev have the letters of the aliases -iv and -ev, so only cmdlets count.
         bool cmdlet = name.Contains('-') || (!exe && workingDirectory is not null && IsWindowsPath(workingDirectory) && CmdletAliases.Contains(name));
-        if (cmdlet && !name.StartsWith("git ", StringComparison.Ordinal) && arguments.Select(argument => argument.Text).FirstOrDefault(IsVariableParameter) is { } saved)
+        if (cmdlet && !name.StartsWith("git ", StringComparison.Ordinal) && arguments.Where(argument => !argument.Quoted).Select(argument => argument.Text).FirstOrDefault(IsVariableParameter) is { } saved)
         {
             return CommandVerdict.Rejected($"the parameter '{saved}' saves a value in a variable, which the server can't follow");
         }
@@ -433,7 +453,7 @@ public static partial class PermissionPolicy
             {
                 int equals = text.IndexOf('=');
                 string option = equals < 0 ? text : text[..equals];
-                if (option.Length >= 3 && !SafeLongOptions.Contains(option)
+                if (option.Length >= 3 && !IsSafeLongOption(name, option)
                     && UnsafeOptions.Any(unsafeOption => unsafeOption.StartsWith("--", StringComparison.Ordinal) && unsafeOption.StartsWith(option, StringComparison.OrdinalIgnoreCase)))
                 {
                     return text;
@@ -601,6 +621,18 @@ public static partial class PermissionPolicy
 
             // The text that git log, diff, and show search for with -S and -G isn't a path. In other git
             // commands, these letters mean something else.
+            // git --help opens a manual page in a pager or a browser. A pathspec that starts with a colon,
+            // such as :/, starts from the root of the repository.
+            if (git && !onlyOperands && token == "--help")
+            {
+                return CommandVerdict.Rejected("git --help isn't accepted, because it opens a pager or a browser");
+            }
+
+            if (git && token.StartsWith(':') && !patterns.Contains(i))
+            {
+                return CommandVerdict.Rejected($"the pathspec '{token}' starts from the root of the repository, which can be above the working directory. Write a path relative to the working directory", outside: true);
+            }
+
             // git diff --no-index compares any two files, also outside a repository.
             if (name == "git diff" && (token == "--no-index" || token.StartsWith("--no-index=", StringComparison.Ordinal)))
             {
@@ -673,7 +705,8 @@ public static partial class PermissionPolicy
         {
             return char.ToLowerInvariant(text[0]) switch
             {
-                'c' or 'd' or 'f' or 'g' => true,
+                // /f: reads the names of the files to search from a file, where the check can't see them.
+                'c' or 'd' or 'g' => true,
                 'a' => text.Length is 3 or 4 && text.AsSpan(2).IndexOfAnyExcept("0123456789abcdefABCDEF") < 0,
                 _ => false,
             };
@@ -695,14 +728,14 @@ public static partial class PermissionPolicy
     // -OutVariable and its kind, also shortened, as in -OutV, or by their aliases -ov, -ev, -iv, -wv, and -pv.
     private static bool IsVariableParameter(string text)
     {
-        if (text.Length < 3 || text[0] != '-' || text[1] == '-')  // "-ov" has three characters.
+        if (text.Length < 3 || text[0] != '-' || text[1] == '-')
         {
             return false;
         }
 
         int colon = text.IndexOf(':');
         string parameter = (colon < 0 ? text[1..] : text[1..colon]).ToLowerInvariant();
-        return parameter is "ov" or "ev" or "iv" or "wv" or "pv"
+        return parameter is "ov" or "ev" or "iv" or "wv" or "pv" or "pi"
             || (parameter.Length >= 3 && VariableParameters.Any(variable => variable.StartsWith(parameter, StringComparison.Ordinal)));
     }
 
@@ -763,7 +796,7 @@ public static partial class PermissionPolicy
     private static CommandVerdict? OutsidePath(string value, bool switches, string workingDirectory)
     {
         // In some shells, a pattern such as .* or .[.] matches the folder above.
-        if (value.Replace('\\', '/').Split('/').Any(part => part.StartsWith('.') && part.IndexOfAny(['*', '?', '[']) >= 0))
+        if (value.Replace('\\', '/').Split('/').Any(part => part.Length >= 2 && part[0] == '.' && part[1] is '.' or '*' or '?' or '[' && part.IndexOfAny(['*', '?', '[']) >= 0))
         {
             return CommandVerdict.Rejected($"the pattern '{value}' can match '..', the folder above. Write a pattern that doesn't start with a dot", outside: true);
         }
@@ -772,7 +805,7 @@ public static partial class PermissionPolicy
         string path = string.Join('/', value.Replace('\\', '/').Split('/').Select(part =>
             part.Length > 2 && part.StartsWith("..", StringComparison.Ordinal) && part.AsSpan().IndexOfAnyExcept('.', ' ', '\t') < 0 ? ".." : part));
         bool changed = !string.Equals(path, value.Replace('\\', '/'), StringComparison.Ordinal);
-        bool outside = LooksLikeOutsideCandidate(changed ? path : value, switches && !changed) && !IsInside(changed ? path : value, workingDirectory) && !IsInsideAdditional(value);
+        bool outside = LooksLikeOutsideCandidate(changed ? path : value, switches && !changed) && !IsInside(changed ? path : value, workingDirectory) && !IsInsideAdditional(changed ? path : value);
 
         // A POSIX shell on Windows, such as Git Bash, reads "\." as ".", so "a/\.\./\.\." climbs too.
         // It reads "C\:/x" as "C:/x" too. A backslash before another character is a Windows separator.
@@ -861,7 +894,11 @@ public static partial class PermissionPolicy
             "rg" => GrepPatterns(args, RipgrepSyntax, stopAtDashes: false, attachedFiles),
             "git grep" => GrepPatterns(args, GitGrepSyntax, stopAtDashes: true, attachedFiles),
             "findstr" => FindstrPatterns(args),
-            "select-string" or "sls" => SelectStringPatterns(args),
+            // PowerShell never reads a quoted argument as the name of a parameter, and a comma goes on with a
+            // list across a space. Then the positions of the pattern are in doubt, and every argument is checked.
+            "select-string" or "sls" => arguments.Any(argument => (argument.Quoted && argument.Text.StartsWith('-')) || argument.Text.StartsWith(',') || argument.Text.EndsWith(','))
+                ? []
+                : SelectStringPatterns(args),
             _ => [],
         };
     }

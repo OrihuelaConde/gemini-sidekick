@@ -178,6 +178,17 @@ public static partial class PermissionPolicy
         return segments;
     }
 
+    /// <summary>Determines whether a path names one of git's own files, such as <c>.git/config</c> or a hook.</summary>
+    /// <param name="path">The path that the agent reported.</param>
+    /// <returns><see langword="true"/> if a part of the path is <c>.git</c>.</returns>
+    /// <remarks>
+    /// git runs the programs that its configuration and its hooks name, so a task that can change them can
+    /// run any program with a read-only git command. Windows drops the dots and spaces at the end of a name.
+    /// </remarks>
+    public static bool IsGitInternal(string path) =>
+        path.Replace('\\', '/').Split('/').Any(part => part.TrimEnd('.', ' ').Equals(".git", StringComparison.OrdinalIgnoreCase)
+            || part.StartsWith(".git:", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Determines whether a tool kind changes the user's computer.</summary>
     /// <param name="kind">The ACP tool kind.</param>
     /// <returns><see langword="true"/> for edits, deletions, moves, and commands.</returns>

@@ -930,7 +930,7 @@ public sealed partial class DelegatedTask
         if (record.Status == "completed"
             && !record.Approved
             && PermissionPolicy.IsMutation(record.Kind)
-            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => !PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path, write: true) && !IsScratchPath(path))))
+            && (!PermissionPolicy.Allows(Permission, record.Kind) || (Permission == PermissionLevel.AcceptEdits && record.Paths.Any(path => PermissionPolicy.IsGitInternal(path) || (!PermissionPolicy.IsInside(path, WorkingDirectory) && !IsAgentPrivatePath(path, write: true) && !IsScratchPath(path)))))
             && !(record.Paths.Count > 0 && record.Paths.All(path => IsAgentPrivatePath(path, write: true) || IsScratchPath(path))))
         {
             record.Violation = true;
@@ -1048,6 +1048,7 @@ public sealed partial class DelegatedTask
     /// other folders hold the sign-in of other Google tools, a browser profile, and the user's own
     /// conversations. A path that climbs with <c>..</c> doesn't count, and neither does a change to a
     /// <c>settings.json</c> file, because the agent's settings hold the permission mode that the server relies on.
+    /// Windows opens that file also by a name with a dot or a space at the end, and by a short name with <c>~</c>.
     /// </remarks>
     public static bool IsAgentPrivatePath(string path, bool write, string? geminiHome, string? dataDirectory)
     {
@@ -1068,7 +1069,7 @@ public sealed partial class DelegatedTask
         string[] own = dataDirectory is null ? ["antigravity-cli", "antigravity"] : [dataDirectory];
         bool inOwn = own.Contains(rest[0], StringComparer.OrdinalIgnoreCase);
         return write
-            ? inOwn && !rest[^1].Equals("settings.json", StringComparison.OrdinalIgnoreCase)
+            ? inOwn && !rest[^1].StartsWith("settings.json", StringComparison.OrdinalIgnoreCase) && !rest[^1].Contains('~')
             : inOwn || rest[0].Equals("config", StringComparison.OrdinalIgnoreCase);
     }
 

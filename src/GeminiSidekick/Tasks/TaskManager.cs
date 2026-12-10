@@ -963,6 +963,14 @@ public sealed class TaskManager
             reason = $"the path '{target}' is outside the working directory, and only the full-access level changes files there";
         }
 
+        // git runs the programs that its configuration and its hooks name.
+        if (allow && task.Permission == PermissionLevel.AcceptEdits && kind is "edit" or "delete" or "move"
+            && RequestedPaths(toolCall).Concat(knownPaths).FirstOrDefault(PermissionPolicy.IsGitInternal) is { } internalFile)
+        {
+            allow = false;
+            reason = $"the path '{internalFile}' is one of git's own files, and only the full-access level changes them";
+        }
+
         // With the user's consent to be asked, a denial becomes a question, and the user decides this one operation.
         if (!allow && task.AsksUser)
         {
