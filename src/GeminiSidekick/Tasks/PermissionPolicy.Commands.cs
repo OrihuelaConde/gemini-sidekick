@@ -499,19 +499,16 @@ public static partial class PermissionPolicy
                 return CommandVerdict.Rejected($"the argument '{token}' starts with =, which zsh expands to the path of a program. Quote it, or write a path relative to the working directory", outside: true);
             }
 
-            // findstr reads its switches in ways of its own: it takes a value after a group, as in /rc:text, and
-            // skips characters such as - and 0 inside one. Only the plain forms pass: one letter, or one of
-            // the letters that take a value, a colon, and the value.
-            if (name == "findstr" && token.Length >= 2 && token[0] is '/' or '-'
-                && !(token.Length == 2 && char.IsAsciiLetter(token[1]))
-                && !(token.Length >= 3 && token[2] == ':' && char.ToLowerInvariant(token[1]) is 'c' or 'd' or 'f' or 'g' or 'a')
-                && !token.Equals("/offline", StringComparison.OrdinalIgnoreCase) && !token.Equals("/off", StringComparison.OrdinalIgnoreCase))
+            // findstr reads its switches in ways of its own: it takes a value after a group, as in /rc:text,
+            // skips characters such as - and 0 inside one, and goes on reading switches after the color of
+            // /a:. Only the plain forms pass.
+            if (name == "findstr" && token.Length >= 2 && token[0] is '/' or '-' && !IsPlainFindstrSwitch(token[1..]))
             {
-                return CommandVerdict.Rejected($"the server doesn't accept the findstr switch '{token}'. Write each switch apart, as in /r /s /c:text. For text that starts with / or -, use /c:text");
+                return CommandVerdict.Rejected($"the server doesn't accept the findstr switch '{token}'. Write a switch that takes a value apart, as in /si /c:text. For text that starts with / or -, use /c:text");
             }
 
             // where.exe takes "folder:pattern" and "$env:pattern", which name a folder that the path checks don't see.
-            if (name == "where" && windowsDirectory && token.IndexOf(':', token.Length >= 2 && char.IsAsciiLetter(token[0]) && token[1] == ':' ? 2 : 0) >= 0)
+            if (name == "where" && switches && token.IndexOf(':', token.Length >= 2 && char.IsAsciiLetter(token[0]) && token[1] == ':' ? 2 : 0) >= 0)
             {
                 return CommandVerdict.Rejected($"the argument '{token}' uses the folder:pattern form of where.exe. Use /r with a folder inside the working directory instead", outside: true);
             }
@@ -547,10 +544,12 @@ public static partial class PermissionPolicy
 
             // The text that git log, diff, and show search for with -S and -G isn't a path. In other git
             // commands, these letters mean something else.
-            // The text after a lone -S isn't exempt: an option before it can take the -S as its own value, and
-            // then that text is a file.
+            // After a lone -S, the text is exempt only when no option before the -S can take it as its own
+            // value, as --line-prefix does. Then the text would be a file.
+            string beforePrevious = i > 1 ? arguments[i - 2].Text : "";
             if (name is "git log" or "git diff" or "git show" && !onlyOperands
-                && (token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)))
+                && (token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)
+                    || (previous is "-S" or "-G" && (!beforePrevious.StartsWith('-') || GitSwitchesWithoutValue.Contains(beforePrevious)))))
             {
                 continue;
             }
@@ -595,6 +594,30 @@ public static partial class PermissionPolicy
         }
 
         return null;
+    }
+
+    // Options of git log, diff, and show that take no value, so the argument after them is an option of its own.
+    private static readonly HashSet<string> GitSwitchesWithoutValue = new(StringComparer.Ordinal)
+    {
+        "--oneline", "-p", "--patch", "--stat", "--all", "--name-only", "--name-status", "--pickaxe-regex", "--pickaxe-all", "-i", "--no-merges",
+        "--reverse", "--follow", "--graph", "--decorate", "-w", "--no-color", "--cached", "--staged", "--shortstat", "--numstat", "--summary",
+    };
+
+    // One or more switches without a value, such as i or si, or one switch with its value.
+    private static bool IsPlainFindstrSwitch(string text)
+    {
+        if (text.Length >= 2 && text[1] == ':')
+        {
+            return char.ToLowerInvariant(text[0]) switch
+            {
+                'c' or 'd' or 'f' or 'g' => true,
+                'a' => text.Length is 3 or 4 && text.AsSpan(2).IndexOfAnyExcept("0123456789abcdefABCDEF") < 0,
+                _ => false,
+            };
+        }
+
+        return text.Equals("offline", StringComparison.OrdinalIgnoreCase) || text.Equals("off", StringComparison.OrdinalIgnoreCase)
+            || text.AsSpan().IndexOfAnyExcept("belrsvxinmopBELRSVXINMOP") < 0;
     }
 
     // In PowerShell, these names are aliases of cmdlets, unless the line names the program with .exe.
