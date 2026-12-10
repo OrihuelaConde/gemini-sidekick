@@ -499,6 +499,20 @@ public static partial class PermissionPolicy
                 return CommandVerdict.Rejected($"the argument '{token}' starts with =, which zsh expands to the path of a program. Quote it, or write a path relative to the working directory", outside: true);
             }
 
+            // findstr also takes a value after a group of switches, as in /rc:text or /sd:folder, and then the
+            // checks below would read the wrong switch.
+            if (name == "findstr" && token.Length >= 4 && token[0] is '/' or '-' && token.IndexOf(':') is > 2 and int colon
+                && token.AsSpan(1, colon - 1).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") < 0)
+            {
+                return CommandVerdict.Rejected($"the switch '{token}' joins a value to a group of findstr switches. Write the switches apart, as in /r /c:text");
+            }
+
+            // where.exe takes "folder:pattern" and "$env:pattern", which name a folder that the path checks don't see.
+            if (name == "where" && switches && token.IndexOf(':', token.Length >= 2 && char.IsAsciiLetter(token[0]) && token[1] == ':' ? 2 : 0) >= 0)
+            {
+                return CommandVerdict.Rejected($"the argument '{token}' uses the folder:pattern form of where.exe. Use /r with a folder inside the working directory instead", outside: true);
+            }
+
             // findstr /d:, /g:, and /f: take a folder list or a file, in the same argument.
             if (name == "findstr" && token.Length >= 3 && token[0] is '/' or '-' && char.ToLowerInvariant(token[1]) is 'd' or 'g' or 'f' && token[2] == ':')
             {
@@ -523,13 +537,15 @@ public static partial class PermissionPolicy
             bool sortSeparator = name == "sort" && !switches && !onlyOperands
                 && (IsSortSeparatorGroup(token) || token is "--field-separator=/" or "--field-separator=\\"
                     || (token is "/" or "\\" && (previous == "--field-separator" || IsSortSeparatorGroup(previous + "/"))));
-            if (sortSeparator || (name == "rg" && !onlyOperands && token is "--path-separator=/" or "--path-separator=\\"))
+            if (sortSeparator || (name == "rg" && !onlyOperands && (token is "--path-separator=/" or "--path-separator=\\" || (token is "/" or "\\" && previous == "--path-separator"))))
             {
                 continue;
             }
 
-            // The text that git log -S and -G search for isn't a path.
-            if (git && !onlyOperands && previous is "-S" or "-G")
+            // The text that git log, diff, and show search for with -S and -G isn't a path. In other git
+            // commands, these letters mean something else.
+            if (name is "git log" or "git diff" or "git show" && !onlyOperands
+                && (previous is "-S" or "-G" || token.StartsWith("-S", StringComparison.Ordinal) || token.StartsWith("-G", StringComparison.Ordinal)))
             {
                 continue;
             }
@@ -538,7 +554,7 @@ public static partial class PermissionPolicy
             bool folderOfSwitch = switches && ((name == "where" && previous.Equals("/r", StringComparison.OrdinalIgnoreCase))
                 || (name == "sort" && previous.Equals("/t", StringComparison.OrdinalIgnoreCase)));
 
-            if (option && !token.StartsWith("--", StringComparison.Ordinal) && AttachedValue(token, separator) is { } attached)
+            if (option && !token.StartsWith("--", StringComparison.Ordinal) && AttachedValue(token, separator, cmdlet: !git && name.Contains('-')) is { } attached)
             {
                 values.Add(attached);
             }
@@ -579,7 +595,7 @@ public static partial class PermissionPolicy
     // A group of short options of sort that ends with -t and a slash as its value, such as -t/ or -nt/.
     private static bool IsSortSeparatorGroup(string token) =>
         token.Length >= 3 && token[0] == '-' && token[^2] == 't' && token[^1] is '/' or '\\'
-        && token.AsSpan(1, token.Length - 3).IndexOfAnyExcept("bdfghiMmnRrsuVz") < 0;
+        && token.AsSpan(1, token.Length - 3).IndexOfAnyExcept("bCcdfghiMmnRrsuVz") < 0;
 
     // tree, sort.exe, and where.exe have few switches, so anything else that starts with a slash is a path,
     // such as /Windows. findstr has many, and its patterns are found apart.
@@ -595,13 +611,13 @@ public static partial class PermissionPolicy
         {
             "where" => text is "r" or "q" or "f" or "t" or "?",
             "tree" => text is "f" or "a" or "?",
-            "sort" => text is "r" or "l" or "m" or "rec" or "t" or "o" or "?" || text.StartsWith('+'),
+            "sort" => text is "r" or "l" or "m" or "rec" or "t" or "o" or "unique" or "?" || text.StartsWith('+'),
             _ => true,
         };
     }
 
     /// <summary>Finds a path attached to a short option, such as <c>/etc/passwd</c> in <c>-f/etc/passwd</c>.</summary>
-    private static string? AttachedValue(string token, int separator)
+    private static string? AttachedValue(string token, int separator, bool cmdlet)
     {
         int end = separator >= 0 ? separator : token.Length;
         for (int k = 2; k < end; k++)
@@ -613,9 +629,10 @@ public static partial class PermissionPolicy
         }
 
         // A drive letter right before the separator, as in -fC:\file.
-        // After one option letter, as in -fD:file, the path can also be relative to the folder of that drive.
+        // After the options of a program, as in -fD:file or -bfD:file, the path can also be relative to the
+        // folder of that drive. A cmdlet reads the same text as a parameter and its value, as in -ea:Stop.
         if (separator >= 3 && token[separator] == ':' && char.IsAsciiLetter(token[separator - 1])
-            && (separator == 3 || separator + 1 == token.Length || token[separator + 1] is '/' or '\\'))
+            && (!cmdlet || separator + 1 == token.Length || token[separator + 1] is '/' or '\\'))
         {
             return token[(separator - 1)..];
         }
@@ -632,10 +649,11 @@ public static partial class PermissionPolicy
         bool outside = LooksLikeOutsideCandidate(changed ? path : value, switches && !changed) && !IsInside(changed ? path : value, workingDirectory) && !IsInsideAdditional(value);
 
         // A POSIX shell on Windows, such as Git Bash, reads "\." as ".", so "a/\.\./\.\." climbs too.
-        if (!outside && value.Contains('\\'))
+        // It reads "C\:/x" as "C:/x" too. A backslash before another character is a Windows separator.
+        if (!outside && (value.Contains("\\.", StringComparison.Ordinal) || value.Contains("\\:", StringComparison.Ordinal)))
         {
             string unescaped = value.Replace("\\", "");
-            outside = unescaped.Split('/').Contains("..") && !IsInside(unescaped, workingDirectory);
+            outside = (unescaped.Split('/').Contains("..") || LooksLikeOutsideCandidate(unescaped, switches: false)) && !IsInside(unescaped, workingDirectory);
         }
 
         // A path on a drive without a folder, such as D:file, starts from the current folder of that drive.

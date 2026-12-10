@@ -9,6 +9,7 @@ This file records the notable changes in each release of Gemini Sidekick. The fo
 - A read-only command could name the root of the disk, as in `ls /`, `grep -rn KEY /`, or `Get-ChildItem \ -Recurse`, and so list and search every folder below the `full-access` level. Version 1.0.0 accepted a lone `/` or `\` anywhere, to allow `sort -t/`. The server now accepts it only as the field separator of `sort`.
 - On Windows, a read-only command could reach the folder above the working directory with `".. "`, because Windows drops the spaces at the end of a name, and another drive with a path such as `-fD:file`. In Git Bash, `a/\.\./\.\.` did the same.
 - On Windows, `where.exe /r /Windows name` searched a folder at the root of the drive, because the server took `/Windows` for a switch. The server now knows the switches of `where.exe`, `sort.exe`, and `tree`, and reads anything else as a path.
+- On Windows, `findstr /rc:text C:\file` and `where.exe ..:*` read outside the working directory. The server refuses a value joined to a group of `findstr` switches and the `folder:pattern` form of `where.exe`.
 
 ### Fixed
 
