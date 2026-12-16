@@ -7,7 +7,7 @@
   Gemini Sidekick
 </h1>
 
-Gemini Sidekick lets Claude delegate tasks to Google Gemini models. It is a local Model Context Protocol (MCP) server that acts as an Agent Client Protocol (ACP) client of the official Antigravity CLI (`agy acp`), and it uses the Google sign-in that the Antigravity CLI already has on your computer. It works in Claude Desktop and in Claude Code.
+Gemini Sidekick lets Claude delegate tasks to Google Gemini models. It is a local Model Context Protocol (MCP) server that acts as an Agent Client Protocol (ACP) client of the official Antigravity CLI (`agy acp`), and it uses the Google sign-in that the Antigravity CLI already has on your computer, or a Gemini API key. It works in Claude Desktop and in Claude Code.
 
 ```text
 Claude Code or Claude Desktop
@@ -42,7 +42,7 @@ A skill can teach Claude to run the Antigravity CLI, and Claude can also run it 
 - Waits for the result, or runs tasks in the background while Claude keeps working.
 - Limits what Gemini can do with three permission levels. The default level is read-only, and the server makes Antigravity ask before every edit and command.
 - Selects the model and its thinking level per task.
-- Keeps Gemini's context between tasks when Claude sends a follow-up to the same session, and forks a session to explore alternatives in parallel.
+- Keeps Gemini's context between tasks when Claude sends a follow-up to the same session, also after a restart of Claude or of the agent, and forks a session to explore alternatives in parallel.
 - Shows Gemini images and files that Claude names by path, without spending Claude's context on them.
 - Lets Gemini read other folders, run the build and test commands that you approve, or work in a git worktree, without full access.
 - Never reads or stores Google credentials. The Antigravity CLI performs the sign-in and keeps the tokens.
@@ -64,7 +64,7 @@ A skill can teach Claude to run the Antigravity CLI, and Claude can also run it 
   ```
 
   To check the installation, run `agy acp --help`.
-- A completed sign-in in the Antigravity CLI. To sign in, run `agy` once, or run `agy acp --login`.
+- A completed sign-in in the Antigravity CLI. To sign in, run `agy` once, or run `agy acp --login`. To use a Gemini API key instead of the sign-in, see [Configure Gemini Sidekick](docs/configuration.md).
 
 Gemini Sidekick has been verified with `agy` 1.5.25 on Windows x64. The builds for the other systems pass the same tests against a scripted agent.
 
