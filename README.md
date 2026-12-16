@@ -36,8 +36,6 @@ A skill can teach Claude to run the Antigravity CLI, and Claude can also run it 
 | Permission levels | Applied by the server, with `read-only` as the default | Applied only if Claude follows the instructions | None |
 | Antigravity terms | Always the unmodified `agy acp`, a supported interface | Depend on what the skill runs | Depend on what Claude runs |
 
-The three skills of the plugin only tell Claude when to call those tools and what to report. The steps of a delegation run in the server.
-
 ## Features
 
 - Delegates whole tasks, such as reviews, investigations, and implementations, to Gemini. Antigravity runs each task as an autonomous agent with its own tools.
