@@ -16,6 +16,28 @@ Claude Code or Claude Desktop
             └─ Gemini models
 ```
 
+## Why delegate through Gemini Sidekick
+
+Gemini Sidekick keeps Claude's tokens for the work that needs Claude, and gives each plan and each change the review of a second model:
+
+- **Claude plans, and Gemini challenges the plan.** Before Claude acts on a plan, Gemini looks for its weak points, and Claude reports the objections that hold.
+- **Claude writes the code, and Gemini reviews the diff.** A model that didn't write the code reads it with a context of its own.
+- **Claude keeps working, and Gemini investigates in the background.** Claude gets the result as a notification when Gemini ends.
+- **Gemini reads the files, and Claude reads one report.** Gemini works in its own session, so what it reads and searches spends its context, not Claude's.
+
+### Why an MCP server and not a skill
+
+A skill can teach Claude to run the Antigravity CLI, and Claude can also run it without help. Both ways spend Claude's tokens on the steps of each delegation. Gemini Sidekick does those steps in the server, so Claude makes one tool call and reads one report.
+
+| | Gemini Sidekick | A skill that runs the CLI | Claude with the CLI by itself |
+|---|---|---|---|
+| What Claude spends | One tool call and one report | The instructions of the skill, and the commands that Claude builds from them | Trial and error, and the console output |
+| Sessions, forks, git worktrees, and background tasks | Tools of the server, which work the same way every time | Steps that Claude carries out from the instructions | Steps that Claude improvises |
+| Permission levels | Applied by the server, with `read-only` as the default | Applied only if Claude follows the instructions | None |
+| Antigravity terms | Always the unmodified `agy acp`, a supported interface | Depend on what the skill runs | Depend on what Claude runs |
+
+The three skills of the plugin only tell Claude when to call those tools and what to report. The steps of a delegation run in the server.
+
 ## Features
 
 - Delegates whole tasks, such as reviews, investigations, and implementations, to Gemini. Antigravity runs each task as an autonomous agent with its own tools.
